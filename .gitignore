@@ -1,0 +1,7 @@
+/.build/
+/build*/
+/twister-out*/
+/.venv/
+/.west/
+__pycache__/
+*.py[cod]

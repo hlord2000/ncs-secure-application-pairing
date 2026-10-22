@@ -1,0 +1,192 @@
+{
+  "module": "ncs-secure-application-pairing",
+  "source_repository": "https://github.com/hlord2000/sdk-nrf",
+  "source_head": "b083c738d2b2029ef4624375f55a9c29fdb3b7f9",
+  "sdk_base": "9e0a1ef016db5eb7d3f7373fad795e93af25e193",
+  "snapshot": "working tree including uncommitted SAP v2 security changes and untracked protocol specification/vectors",
+  "structure_reference": {
+    "repository": "https://github.com/nrfconnect/ncs-hid",
+    "commit": "a3eac78bbc67fc77f6787dce7b9e90718e5cf31b"
+  },
+  "source_status": [
+    " M doc/nrf/libraries/bluetooth/services/sap.rst",
+    " M include/bluetooth/services/sap.h",
+    " M include/bluetooth/services/sap_protocol.h",
+    " M samples/bluetooth/sap_demo/README.rst",
+    " M samples/bluetooth/sap_demo/prj.conf",
+    " M samples/bluetooth/sap_demo/src/demo_credentials.c",
+    " M subsys/bluetooth/services/sap/sap_internal.h",
+    " M subsys/bluetooth/services/sap/sap_service.c",
+    " M tests/subsys/bluetooth/services/sap/transport/prj.conf",
+    " M tests/subsys/bluetooth/services/sap/transport/src/main.c",
+    "?? doc/nrf/libraries/bluetooth/services/sap-v2.rst",
+    "?? tests/subsys/bluetooth/services/sap/transport/vectors/generate.py",
+    "?? tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.h",
+    "?? tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.json"
+  ],
+  "adaptations": {
+    "tests/subsys/bluetooth/services/sap/transport/CMakeLists.txt": "Resolve internal headers from this standalone module instead of ZEPHYR_NRF_MODULE_DIR; add separate wire_contract.c tests. Original transport/src/main.c is unchanged."
+  },
+  "files": [
+    {
+      "source": "LICENSE",
+      "destination": "LICENSE",
+      "sha256": "47d92141c69e74a0166c319a41e5005ce2b87f0498e5dbd5a0c5a34f9ef63954"
+    },
+    {
+      "source": "include/bluetooth/services/sap.h",
+      "destination": "include/bluetooth/services/sap.h",
+      "sha256": "d4f2371db77b9a577174a889b1ee81e921a2d273d39e5655c1410c3112a9477a"
+    },
+    {
+      "source": "include/bluetooth/services/sap_protocol.h",
+      "destination": "include/bluetooth/services/sap_protocol.h",
+      "sha256": "7ee1885beea3747a3b41c4116d87d9947c65de7180dcf9b979982b3efebaf23d"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/CMakeLists.txt",
+      "destination": "subsys/bluetooth/services/sap/CMakeLists.txt",
+      "sha256": "9a15392088f4915077fc57da5c56e70027c468d9300d100bfd73f4afe9b66804"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/Kconfig.sap",
+      "destination": "subsys/bluetooth/services/sap/Kconfig.sap",
+      "sha256": "bef0e0f8991120be0abfb0a950ee612b8cb1e55ebb5bd4e75478b57a47b941e6"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/sap_crypto.c",
+      "destination": "subsys/bluetooth/services/sap/sap_crypto.c",
+      "sha256": "4377166cd9f1e343c9562f91f8523472460a2d444b1d6725e1ff65016a5c72a0"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/sap_crypto.h",
+      "destination": "subsys/bluetooth/services/sap/sap_crypto.h",
+      "sha256": "76705d3d4763bc0a080b7ac70347bce16612bac02b7389e851fe5e5cf44c9b63"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/sap_internal.h",
+      "destination": "subsys/bluetooth/services/sap/sap_internal.h",
+      "sha256": "46c7863f5b2ecb1fdb3eea0c841dc118cb7c2cd3720a54419d56e630dbc27480"
+    },
+    {
+      "source": "subsys/bluetooth/services/sap/sap_service.c",
+      "destination": "subsys/bluetooth/services/sap/sap_service.c",
+      "sha256": "4aa4c23cf1da9f24c0d7942ccdded013eb9e2531a71e2e0e446ab08e3cba4301"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/CMakeLists.txt",
+      "destination": "samples/bluetooth/sap_demo/CMakeLists.txt",
+      "sha256": "8502691dfb27c5238e601d86e31dee3247adba1de481915c9037a965046145b1"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/Kconfig",
+      "destination": "samples/bluetooth/sap_demo/Kconfig",
+      "sha256": "4b4760a4931878d45e772527342e7f1ada168359ed272e26aa7ad7631252ddc2"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/Kconfig.sysbuild",
+      "destination": "samples/bluetooth/sap_demo/Kconfig.sysbuild",
+      "sha256": "9d7895eb80b6423b60bcfcf3ff3d761b1abf2f32948f2adfad9ea70cdbbb3a09"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/central.conf",
+      "destination": "samples/bluetooth/sap_demo/central.conf",
+      "sha256": "dae57fb04eecbaf5aa6377a74ec394cebf7beef1025fe6bc4c12a8f15b2b5ef5"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/peripheral.conf",
+      "destination": "samples/bluetooth/sap_demo/peripheral.conf",
+      "sha256": "d8af28390a16ab386904fe6f95f5246e1a42ea3f3ff1d337ea91174748407d27"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/prj.conf",
+      "destination": "samples/bluetooth/sap_demo/prj.conf",
+      "sha256": "028655eb5f537a7c3c629a8142b4281417c5808df6b40b16e547dc6c54568e5d"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/demo_credentials.c",
+      "destination": "samples/bluetooth/sap_demo/src/demo_credentials.c",
+      "sha256": "d392e76ffcfdb91375ac2f74bb899d30cfdf32c0cc39aad3aff9a25605d45f40"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/demo_credentials.h",
+      "destination": "samples/bluetooth/sap_demo/src/demo_credentials.h",
+      "sha256": "1e3c7c1cd27c062bfe7fd6d9168e355d17634e19591a7796a7c6c1f813029e1d"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/demo_protocol.h",
+      "destination": "samples/bluetooth/sap_demo/src/demo_protocol.h",
+      "sha256": "20f6220c4360da5920111b9f5fbe028b2f31cb45b53177b797c4dc2a7f78bf56"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/main.c",
+      "destination": "samples/bluetooth/sap_demo/src/main.c",
+      "sha256": "a8e1cb8573dfeb3d1d6d87973111484f731f66e7c8f4888e858ff7ee54773da8"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/sap_central.c",
+      "destination": "samples/bluetooth/sap_demo/src/sap_central.c",
+      "sha256": "fce36d0658bcca6f7eb680a89919f31a8ddf116b00577e8bafb7c470309f9e2a"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/src/sap_peripheral.c",
+      "destination": "samples/bluetooth/sap_demo/src/sap_peripheral.c",
+      "sha256": "f8b07c357aa0de8151029e376109538f5702d0f6e8a1479f3a725fe7a39a6461"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/sysbuild/ipc_radio/prj.conf",
+      "destination": "samples/bluetooth/sap_demo/sysbuild/ipc_radio/prj.conf",
+      "sha256": "45555469425b2be4e55aadf8cce545731f2a2ff627053fd51655e5eed1bc99f6"
+    },
+    {
+      "source": "samples/bluetooth/sap_demo/tests.yaml",
+      "destination": "samples/bluetooth/sap_demo/tests.yaml",
+      "sha256": "14d79b01ca0fd70bf56716a46d095baa356d79b11f9363ea80d7b94bf51fabbc"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/CMakeLists.txt",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/CMakeLists.txt",
+      "sha256": "615b9085a4599850a652d6b4606959795d35f84d300737b5ba2c5987fda43cf0"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/prj.conf",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/prj.conf",
+      "sha256": "d94e4cbab62fa9b3d8dea9734516234467cdacbaa4d98c03ca6fc5ab5ee8c70d"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/src/main.c",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/src/main.c",
+      "sha256": "7cd6d8e2f36194dd6799c566c45ad3c64be7cf2a0df101a06f8d2c4d9a5245ed"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/tests.yaml",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/tests.yaml",
+      "sha256": "1ff5a56a05fe35d25c426f3d08c3b6fc5341f0bcfb03d35d4650950a0dc6027b"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/vectors/generate.py",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/vectors/generate.py",
+      "sha256": "f24f5b831605cb52e4e58fbe3d83ad0a1d74172b5dd1a7637881ccacbe2109f6"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.h",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.h",
+      "sha256": "e9abcc1df9e6eb11cbef4bfc102ceacbd6a8994dcf41caa345a1b9e92d65da86"
+    },
+    {
+      "source": "tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.json",
+      "destination": "tests/subsys/bluetooth/services/sap/transport/vectors/sap-v2.json",
+      "sha256": "14cefe17e54d52270a239573ff3931781638ea18f4a97551905536ff33150099"
+    },
+    {
+      "source": "doc/nrf/libraries/bluetooth/services/sap.rst",
+      "destination": "doc/libraries/bluetooth/services/sap.rst",
+      "sha256": "96fae76d603f90a34c97ca92d8314661c3f51df32e61f6b85d019318bb3f11a0"
+    },
+    {
+      "source": "doc/nrf/libraries/bluetooth/services/sap-v2.rst",
+      "destination": "doc/libraries/bluetooth/services/sap-v2.rst",
+      "sha256": "3b66e7c9c18aaec10d770d4e394ae0ef3ba44b17e6ebb8b690f44b8a4c7a407b"
+    }
+  ]
+}

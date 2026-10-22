@@ -1,0 +1,8 @@
+name: ncs-secure-application-pairing
+build:
+  cmake: .
+  kconfig: Kconfig
+samples:
+  - samples
+tests:
+  - tests

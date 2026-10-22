@@ -1,0 +1,11 @@
+tests:
+  bluetooth.services.sap.bsim.security:
+    tags: [bluetooth, sap, crypto, security]
+    depends_on: bsim
+    platform_allow: [nrf52_bsim/native]
+    integration_platforms: [nrf52_bsim/native]
+    harness: bsim
+    harness_config:
+      fixture: bsim_multi_test
+      bsim_exe_name: sap_security
+    timeout: 120

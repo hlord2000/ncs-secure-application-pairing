@@ -1,0 +1,12 @@
+manifest:
+  remotes:
+    - name: ncs
+      url-base: https://github.com/nrfconnect
+  projects:
+    - name: nrf
+      remote: ncs
+      repo-path: sdk-nrf
+      revision: 9e0a1ef016db5eb7d3f7373fad795e93af25e193
+      import: true
+  self:
+    path: ncs-secure-application-pairing
