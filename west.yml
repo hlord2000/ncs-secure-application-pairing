@@ -6,7 +6,7 @@ manifest:
     - name: nrf
       remote: ncs
       repo-path: sdk-nrf
-      revision: 9e0a1ef016db5eb7d3f7373fad795e93af25e193
+      revision: v3.5.0-preview4
       import: true
   self:
     path: ncs-secure-application-pairing

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="627" viewBox="0 0 1200 627" font-family="'Liberation Sans', 'DejaVu Sans', Arial, sans-serif">
+  <rect width="1200" height="627" fill="#FFFFFF"/>
+
+  <!-- title -->
+  <text x="40" y="60" font-size="36" font-weight="700" fill="#1D2B36">SAP pairing: P-256 ECDH → ML-KEM-768</text>
+
+  <!-- ================= SAP v2 ================= -->
+  <g transform="translate(0,92)">
+    <rect x="40" y="0" width="1120" height="230" rx="14" fill="#F7F8FA" stroke="#D5DCE2" stroke-width="1.5"/>
+    <text x="72" y="129" font-size="40" font-weight="700" fill="#5B6B7A">SAP v2</text>
+
+    <!-- central -->
+    <rect x="292" y="28" width="76" height="124" rx="12" fill="#FFFFFF" stroke="#5B6B7A" stroke-width="2.5"/>
+    <rect x="302" y="42" width="56" height="84" rx="3" fill="none" stroke="#5B6B7A" stroke-width="1.5"/>
+    <line x1="320" y1="139" x2="340" y2="139" stroke="#5B6B7A" stroke-width="2.5" stroke-linecap="round"/>
+    <text x="330" y="184" font-size="20" text-anchor="middle" fill="#1D2B36">Central</text>
+
+    <!-- peripheral -->
+    <g stroke="#5B6B7A" stroke-width="2.5" stroke-linecap="round">
+      <path d="M1048 46v-10M1070 46v-10M1092 46v-10M1048 144v-10M1070 144v-10M1092 144v-10M1026 68h-10M1026 90h-10M1026 112h-10M1124 68h-10M1124 90h-10M1124 112h-10"/>
+      <rect x="1026" y="46" width="88" height="88" rx="6" fill="#FFFFFF"/>
+      <rect x="1050" y="70" width="40" height="40" rx="2" fill="none" stroke-width="1.5"/>
+    </g>
+    <text x="1070" y="184" font-size="20" text-anchor="middle" fill="#1D2B36">Peripheral</text>
+
+    <!-- arrows -->
+    <text x="690" y="48" font-size="24" font-weight="700" text-anchor="middle" fill="#1D2B36">P-256 public key</text>
+    <line x1="392" y1="62" x2="984" y2="62" stroke="#C0535F" stroke-width="2.5"/>
+    <path d="M1000 62l-18 -8v16z" fill="#C0535F"/>
+    <text x="690" y="108" font-size="24" font-weight="700" text-anchor="middle" fill="#1D2B36">P-256 public key</text>
+    <line x1="408" y1="122" x2="1000" y2="122" stroke="#C0535F" stroke-width="2.5"/>
+    <path d="M392 122l18 -8v16z" fill="#C0535F"/>
+
+    <!-- key -->
+    <rect x="540" y="152" width="300" height="48" rx="24" fill="#FBF0F1" stroke="#C0535F" stroke-width="1.5"/>
+    <text x="690" y="184" font-size="23" font-weight="700" text-anchor="middle" fill="#A23E4A">ECDH → AES-128-GCM</text>
+  </g>
+
+  <!-- ================= SAP v3 ================= -->
+  <g transform="translate(0,338)">
+    <rect x="40" y="0" width="1120" height="230" rx="14" fill="#F0F9FC" stroke="#00A9CE" stroke-width="2"/>
+    <text x="72" y="129" font-size="40" font-weight="700" fill="#0033A0">SAP v3</text>
+
+    <!-- central -->
+    <rect x="292" y="28" width="76" height="124" rx="12" fill="#FFFFFF" stroke="#0033A0" stroke-width="2.5"/>
+    <rect x="302" y="42" width="56" height="84" rx="3" fill="none" stroke="#0033A0" stroke-width="1.5"/>
+    <line x1="320" y1="139" x2="340" y2="139" stroke="#0033A0" stroke-width="2.5" stroke-linecap="round"/>
+    <text x="330" y="184" font-size="20" text-anchor="middle" fill="#1D2B36">Central</text>
+
+    <!-- peripheral -->
+    <g stroke="#0033A0" stroke-width="2.5" stroke-linecap="round">
+      <path d="M1048 46v-10M1070 46v-10M1092 46v-10M1048 144v-10M1070 144v-10M1092 144v-10M1026 68h-10M1026 90h-10M1026 112h-10M1124 68h-10M1124 90h-10M1124 112h-10"/>
+      <rect x="1026" y="46" width="88" height="88" rx="6" fill="#FFFFFF"/>
+      <rect x="1050" y="70" width="40" height="40" rx="2" fill="none" stroke-width="1.5"/>
+    </g>
+    <text x="1070" y="184" font-size="20" text-anchor="middle" fill="#1D2B36">Peripheral</text>
+
+    <!-- arrows -->
+    <text x="690" y="48" font-size="24" text-anchor="middle" fill="#1D2B36"><tspan font-weight="700" fill="#0033A0">ML-KEM-768 public key</tspan></text>
+    <line x1="392" y1="62" x2="984" y2="62" stroke="#0077C8" stroke-width="3.5"/>
+    <path d="M1002 62l-20 -9v18z" fill="#0077C8"/>
+    <text x="690" y="108" font-size="24" text-anchor="middle" fill="#1D2B36"><tspan font-weight="700" fill="#0033A0">ML-KEM ciphertext</tspan></text>
+    <line x1="410" y1="122" x2="1000" y2="122" stroke="#0077C8" stroke-width="3.5"/>
+    <path d="M390 122l20 -9v18z" fill="#0077C8"/>
+
+    <!-- key -->
+    <rect x="460" y="152" width="460" height="48" rx="24" fill="#0033A0"/>
+    <text x="690" y="184" font-size="23" font-weight="700" text-anchor="middle" fill="#FFFFFF">ML-KEM + X25519 → AES-256-GCM</text>
+  </g>
+</svg>
