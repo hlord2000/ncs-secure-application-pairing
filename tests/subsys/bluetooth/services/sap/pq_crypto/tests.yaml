@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Nordic Semiconductor ASA
+#
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+#
+
+tests:
+  bluetooth.services.sap.pq_crypto:
+    platform_allow:
+      - native_sim
+      - nrf54l15dk/nrf54l15/cpuapp
+    integration_platforms:
+      - native_sim
+    tags:
+      - bluetooth
+      - sap
+      - pqc
