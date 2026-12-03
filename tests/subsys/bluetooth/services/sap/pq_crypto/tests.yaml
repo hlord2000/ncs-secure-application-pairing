@@ -5,11 +5,11 @@
 
 tests:
   bluetooth.services.sap.pq_crypto:
+    # PSA ML-KEM comes from nrf_security (CRACEN); native_sim's PSA has none.
     platform_allow:
-      - native_sim
       - nrf54l15dk/nrf54l15/cpuapp
     integration_platforms:
-      - native_sim
+      - nrf54l15dk/nrf54l15/cpuapp
     tags:
       - bluetooth
       - sap

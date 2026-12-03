@@ -10,7 +10,6 @@ menuconfig BT_SAP
 	depends on BT_CONN
 	depends on BT_SMP
 	select BT_NRF_SERVICES
-	select WOLFSSL
 	select SETTINGS
 	select MBEDTLS if !BUILD_WITH_TFM
 	select MBEDTLS_PSA_CRYPTO_C if !BUILD_WITH_TFM
@@ -21,10 +20,30 @@ menuconfig BT_SAP
 	select PSA_WANT_KEY_TYPE_ECC_PUBLIC_KEY
 	select PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_IMPORT
 	select PSA_WANT_ECC_SECP_R1_256
+	# SAP v3 hybrid key exchange on PSA (CRACEN on nRF54L15)
+	select PSA_WANT_ALG_ML_KEM
+	select PSA_WANT_ML_KEM_KEY_SIZE_768
+	select PSA_WANT_KEY_TYPE_ML_KEM_KEY_PAIR_GENERATE
+	select PSA_WANT_KEY_TYPE_ML_KEM_KEY_PAIR_EXPORT
+	select PSA_WANT_KEY_TYPE_ML_KEM_PUBLIC_KEY
+	select PSA_WANT_ALG_SHA3_256
+	select PSA_WANT_ALG_SHA3_512
+	select PSA_WANT_ALG_SHAKE128
+	select PSA_WANT_ALG_SHAKE256
+	select PSA_WANT_ALG_ECDH
+	select PSA_WANT_ECC_MONTGOMERY_255
+	select PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE
+	select PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_EXPORT
+	select PSA_WANT_ALG_HMAC
+	select PSA_WANT_KEY_TYPE_HMAC
+	select PSA_WANT_ALG_HKDF
+	select PSA_WANT_KEY_TYPE_DERIVE
+	select PSA_WANT_ALG_GCM
+	select PSA_WANT_KEY_TYPE_AES
 	help
 	  Build the Secure Application Pairing v3 (PQC) protocol library. SAP v3
 	  provides hybrid post-quantum key exchange (X25519 + FIPS 203 ML-KEM-768)
-	  via wolfCrypt, certificate-backed mutual authentication, persistent root-key
+	  via PSA Crypto (CRACEN), certificate-backed mutual authentication, persistent root-key
 	  fast symmetric reconnect ratcheting, chunked GATT framing, and AES-256-GCM
 	  application framing.
 

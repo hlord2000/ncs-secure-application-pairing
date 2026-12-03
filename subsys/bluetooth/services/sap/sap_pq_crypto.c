@@ -4,28 +4,30 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
+/*
+ * SAP v3 hybrid PQ primitives on PSA Crypto. On nRF54L15 every operation goes to
+ * the CRACEN driver: ML-KEM-768 (FIPS 203), X25519, SHA-256, HMAC and AES-256-GCM.
+ * All keys are volatile and destroyed before a function returns, except the
+ * central's ephemeral pair, which lives until sap_pq_central_finish()/abort().
+ */
+
 #include <errno.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <psa/crypto.h>
-
-#include <wolfssl/wolfcrypt/settings.h>
-#include <wolfssl/wolfcrypt/types.h>
-#include <wolfssl/wolfcrypt/random.h>
-#include <wolfssl/wolfcrypt/sha256.h>
-#include <wolfssl/wolfcrypt/hmac.h>
-#include <wolfssl/wolfcrypt/aes.h>
-#include <wolfssl/wolfcrypt/curve25519.h>
-#include <wolfssl/wolfcrypt/wc_mlkem.h>
-#include <wolfssl/wolfcrypt/memory.h>
 
 #include "sap_pq_crypto.h"
 
-BUILD_ASSERT(WC_ML_KEM_768_PUBLIC_KEY_SIZE == SAP_PQ_MLKEM_EK_LEN);
-BUILD_ASSERT(WC_ML_KEM_768_CIPHER_TEXT_SIZE == SAP_PQ_MLKEM_CT_LEN);
-BUILD_ASSERT(WC_ML_KEM_SS_SZ == SAP_PQ_MLKEM_SS_LEN);
-BUILD_ASSERT(CURVE25519_KEYSIZE == SAP_PQ_X25519_LEN);
+#ifdef CONFIG_BT_SAP_LOG_LEVEL
+LOG_MODULE_REGISTER(sap_pq_crypto, CONFIG_BT_SAP_LOG_LEVEL);
+#else
+LOG_MODULE_REGISTER(sap_pq_crypto, LOG_LEVEL_INF);
+#endif
+
+#define MLKEM_BITS  768U
+#define X25519_BITS 255U
 
 static const uint8_t label_sap3[] = {'S', 'A', 'P', '3'};
 static const char label_rid[] = "SAP3 rid";
@@ -34,24 +36,11 @@ static const char label_ratchet[] = "SAP3 ratchet";
 K_MUTEX_DEFINE(pq_lock);
 
 static bool initialized;
-static WC_RNG rng;
 static struct sap_pq_metrics metrics;
 
-/* Central ephemeral state. Static so that no heap and little stack is used. */
-static MlKemKey central_mlkem;
-static curve25519_key central_x25519;
-static bool central_pending;
-
-/* Peripheral scratch, used under pq_lock only. */
-static MlKemKey periph_mlkem;
-static curve25519_key periph_x25519;
-static curve25519_key peer_x25519_key;
-
-/* wolfCrypt RNG hook (CUSTOM_RAND_GENERATE_BLOCK in wolfssl_user_settings.h). */
-int sap_pq_rand_block(unsigned char *output, unsigned int sz)
-{
-	return (psa_generate_random(output, sz) == PSA_SUCCESS) ? 0 : -1;
-}
+/* Central ephemeral keys (PSA key ids, key material lives in the PSA key store). */
+static psa_key_id_t central_mlkem;
+static psa_key_id_t central_x25519;
 
 void sap_pq_zeroize(void *buf, size_t len)
 {
@@ -73,17 +62,24 @@ static uint32_t cyc_us(uint32_t start)
 	return k_cyc_to_us_floor32(k_cycle_get_32() - start);
 }
 
+static void destroy(psa_key_id_t *key)
+{
+	if (*key != PSA_KEY_ID_NULL) {
+		(void)psa_destroy_key(*key);
+		*key = PSA_KEY_ID_NULL;
+	}
+}
+
 int sap_pq_init(void)
 {
 	int err = 0;
 
 	k_mutex_lock(&pq_lock, K_FOREVER);
 	if (!initialized) {
-		if (psa_crypto_init() != PSA_SUCCESS || wolfCrypt_Init() != 0 ||
-		    wc_InitRng(&rng) != 0) {
-			err = -EIO;
-		} else {
+		if (psa_crypto_init() == PSA_SUCCESS) {
 			initialized = true;
+		} else {
+			err = -EIO;
 		}
 	}
 	k_mutex_unlock(&pq_lock);
@@ -112,67 +108,84 @@ static bool all_zero(const uint8_t *buf, size_t len)
 	return acc == 0;
 }
 
-/* X25519(priv, peer_pub) into out[32]. RFC 7748 all-zero result rejected. */
-static int x25519_shared(curve25519_key *priv, const uint8_t peer_pub[SAP_PQ_X25519_LEN],
+/* Shared-secret output key for psa_encapsulate/psa_decapsulate: exported once into the IKM. */
+static void kem_secret_attributes(psa_key_attributes_t *attr)
+{
+	psa_set_key_type(attr, PSA_KEY_TYPE_DERIVE);
+	psa_set_key_bits(attr, SAP_PQ_MLKEM_SS_LEN * 8U);
+	psa_set_key_usage_flags(attr, PSA_KEY_USAGE_EXPORT | PSA_KEY_USAGE_DERIVE);
+	psa_set_key_algorithm(attr, PSA_ALG_HKDF(PSA_ALG_SHA_256));
+	psa_set_key_lifetime(attr, PSA_KEY_LIFETIME_VOLATILE);
+}
+
+static int export_secret(psa_key_id_t *key, uint8_t out[SAP_PQ_MLKEM_SS_LEN])
+{
+	size_t len = 0;
+	psa_status_t st = psa_export_key(*key, out, SAP_PQ_MLKEM_SS_LEN, &len);
+
+	destroy(key);
+	return (st == PSA_SUCCESS && len == SAP_PQ_MLKEM_SS_LEN) ? 0 : -EIO;
+}
+
+static int x25519_keygen(psa_key_id_t *key, uint8_t pub[SAP_PQ_X25519_LEN])
+{
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	uint32_t t = cyc_now();
+	psa_status_t st;
+	size_t len = 0;
+
+	psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+	psa_set_key_bits(&attr, X25519_BITS);
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DERIVE);
+	psa_set_key_algorithm(&attr, PSA_ALG_ECDH);
+	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+
+	st = psa_generate_key(&attr, key);
+	if (st == PSA_SUCCESS) {
+		st = psa_export_public_key(*key, pub, SAP_PQ_X25519_LEN, &len);
+	}
+	metrics.x25519_keygen_us = cyc_us(t);
+
+	if (st != PSA_SUCCESS || len != SAP_PQ_X25519_LEN) {
+		LOG_WRN("X25519 keygen failed (%d)", st);
+		destroy(key);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* X25519(priv, peer_pub). RFC 7748 all-zero result rejected. */
+static int x25519_shared(psa_key_id_t key, const uint8_t peer_pub[SAP_PQ_X25519_LEN],
 			 uint8_t out[SAP_PQ_X25519_LEN])
 {
-	word32 out_len = SAP_PQ_X25519_LEN;
-	uint32_t t;
-	int ret;
+	uint32_t t = cyc_now();
+	psa_status_t st;
+	size_t len = 0;
 
-	wc_curve25519_init(&peer_x25519_key);
-	ret = wc_curve25519_import_public_ex(peer_pub, SAP_PQ_X25519_LEN, &peer_x25519_key,
-					     EC25519_LITTLE_ENDIAN);
-	if (ret != 0) {
-		wc_curve25519_free(&peer_x25519_key);
-		return -EBADMSG;
-	}
-
-	t = cyc_now();
-	ret = wc_curve25519_shared_secret_ex(priv, &peer_x25519_key, out, &out_len,
-					     EC25519_LITTLE_ENDIAN);
+	st = psa_raw_key_agreement(PSA_ALG_ECDH, key, peer_pub, SAP_PQ_X25519_LEN, out,
+				   SAP_PQ_X25519_LEN, &len);
 	metrics.x25519_shared_us = cyc_us(t);
-	wc_curve25519_free(&peer_x25519_key);
 
-	if (ret != 0 || out_len != SAP_PQ_X25519_LEN || all_zero(out, SAP_PQ_X25519_LEN)) {
+	if (st != PSA_SUCCESS || len != SAP_PQ_X25519_LEN || all_zero(out, SAP_PQ_X25519_LEN)) {
+		LOG_WRN("X25519 agreement failed (%d)", st);
 		sap_pq_zeroize(out, SAP_PQ_X25519_LEN);
 		return -EBADMSG;
 	}
 	return 0;
 }
 
-static int x25519_keygen(curve25519_key *key, uint8_t pub[SAP_PQ_X25519_LEN])
-{
-	word32 len = SAP_PQ_X25519_LEN;
-	uint32_t t = cyc_now();
-	int ret;
-
-	ret = wc_curve25519_init(key);
-	if (ret == 0) {
-		ret = wc_curve25519_make_key(&rng, CURVE25519_KEYSIZE, key);
-	}
-	if (ret == 0) {
-		ret = wc_curve25519_export_public_ex(key, pub, &len, EC25519_LITTLE_ENDIAN);
-	}
-	metrics.x25519_keygen_us = cyc_us(t);
-
-	return (ret == 0 && len == SAP_PQ_X25519_LEN) ? 0 : -EIO;
-}
-
 static void central_destroy(void)
 {
-	if (central_pending) {
-		wc_MlKemKey_Free(&central_mlkem);
-		wc_curve25519_free(&central_x25519);
-	}
-	sap_pq_zeroize(&central_mlkem, sizeof(central_mlkem));
-	sap_pq_zeroize(&central_x25519, sizeof(central_x25519));
-	central_pending = false;
+	destroy(&central_mlkem);
+	destroy(&central_x25519);
 }
 
 int sap_pq_central_keygen(uint8_t x25519_pub[SAP_PQ_X25519_LEN],
 			  uint8_t mlkem_ek[SAP_PQ_MLKEM_EK_LEN])
 {
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	psa_status_t st;
+	size_t len = 0;
 	uint32_t t;
 	int err = 0;
 
@@ -187,24 +200,25 @@ int sap_pq_central_keygen(uint8_t x25519_pub[SAP_PQ_X25519_LEN],
 	}
 	central_destroy();
 
-	if (wc_MlKemKey_Init(&central_mlkem, WC_ML_KEM_768, NULL, INVALID_DEVID) != 0) {
-		err = -EIO;
-		goto out;
-	}
-	central_pending = true;
+	psa_set_key_type(&attr, PSA_KEY_TYPE_ML_KEM_KEY_PAIR);
+	psa_set_key_bits(&attr, MLKEM_BITS);
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DECRYPT);
+	psa_set_key_algorithm(&attr, PSA_ALG_ML_KEM);
+	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
 
+	/* CRACEN stores the (d || z) seed; exporting ek runs K-PKE.KeyGen, so time both. */
 	t = cyc_now();
-	if (wc_MlKemKey_MakeKey(&central_mlkem, &rng) != 0) {
-		err = -EIO;
-		goto out;
+	st = psa_generate_key(&attr, &central_mlkem);
+	if (st == PSA_SUCCESS) {
+		st = psa_export_public_key(central_mlkem, mlkem_ek, SAP_PQ_MLKEM_EK_LEN, &len);
 	}
 	metrics.mlkem_keygen_us = cyc_us(t);
-	metrics.mlkem_calls++;
-
-	if (wc_MlKemKey_EncodePublicKey(&central_mlkem, mlkem_ek, SAP_PQ_MLKEM_EK_LEN) != 0) {
+	if (st != PSA_SUCCESS || len != SAP_PQ_MLKEM_EK_LEN) {
+		LOG_WRN("ML-KEM keygen failed (%d)", st);
 		err = -EIO;
 		goto out;
 	}
+	metrics.mlkem_calls++;
 
 	err = x25519_keygen(&central_x25519, x25519_pub);
 
@@ -219,6 +233,9 @@ out:
 int sap_pq_central_finish(const uint8_t peer_x25519[SAP_PQ_X25519_LEN],
 			  const uint8_t mlkem_ct[SAP_PQ_MLKEM_CT_LEN], uint8_t ikm[SAP_PQ_IKM_LEN])
 {
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	psa_key_id_t ss = PSA_KEY_ID_NULL;
+	psa_status_t st;
 	uint32_t t;
 	int err;
 
@@ -227,29 +244,34 @@ int sap_pq_central_finish(const uint8_t peer_x25519[SAP_PQ_X25519_LEN],
 	}
 
 	k_mutex_lock(&pq_lock, K_FOREVER);
-	if (!central_pending) {
+	if (central_mlkem == PSA_KEY_ID_NULL || central_x25519 == PSA_KEY_ID_NULL) {
 		err = -EINVAL;
 		goto out;
 	}
 
-	err = x25519_shared(&central_x25519, peer_x25519, ikm);
+	err = x25519_shared(central_x25519, peer_x25519, ikm);
 	if (err) {
 		goto out;
 	}
 
-	/* FIPS 203 decapsulation uses implicit rejection: a bad ct yields a
-	 * pseudorandom secret, so failure surfaces later as a CF/PF tag mismatch.
+	/* FIPS 203 implicit rejection: a bad ct yields a pseudorandom secret, so the
+	 * failure surfaces later as a CF/PF tag mismatch.
 	 */
+	kem_secret_attributes(&attr);
 	t = cyc_now();
-	if (wc_MlKemKey_Decapsulate(&central_mlkem, ikm + SAP_PQ_X25519_LEN, mlkem_ct,
-				    SAP_PQ_MLKEM_CT_LEN) != 0) {
+	st = psa_decapsulate(central_mlkem, PSA_ALG_ML_KEM, mlkem_ct, SAP_PQ_MLKEM_CT_LEN, &attr,
+			     &ss);
+	metrics.mlkem_decaps_us = cyc_us(t);
+	if (st != PSA_SUCCESS) {
+		LOG_WRN("ML-KEM decapsulate failed (%d)", st);
 		err = -EBADMSG;
 		goto out;
 	}
-	metrics.mlkem_decaps_us = cyc_us(t);
 	metrics.mlkem_calls++;
+	err = export_secret(&ss, ikm + SAP_PQ_X25519_LEN);
 
 out:
+	destroy(&ss);
 	if (err) {
 		sap_pq_zeroize(ikm, SAP_PQ_IKM_LEN);
 	}
@@ -270,8 +292,12 @@ int sap_pq_peripheral_respond(const uint8_t peer_x25519[SAP_PQ_X25519_LEN],
 			      uint8_t x25519_pub[SAP_PQ_X25519_LEN],
 			      uint8_t mlkem_ct[SAP_PQ_MLKEM_CT_LEN], uint8_t ikm[SAP_PQ_IKM_LEN])
 {
-	bool mlkem_init = false;
-	bool x_init = false;
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	psa_key_id_t ek = PSA_KEY_ID_NULL;
+	psa_key_id_t x = PSA_KEY_ID_NULL;
+	psa_key_id_t ss = PSA_KEY_ID_NULL;
+	psa_status_t st;
+	size_t len = 0;
 	uint32_t t;
 	int err = 0;
 
@@ -285,50 +311,48 @@ int sap_pq_peripheral_respond(const uint8_t peer_x25519[SAP_PQ_X25519_LEN],
 		goto out;
 	}
 
-	if (wc_MlKemKey_Init(&periph_mlkem, WC_ML_KEM_768, NULL, INVALID_DEVID) != 0) {
-		err = -EIO;
-		goto out;
-	}
-	mlkem_init = true;
-
-	/* Includes the FIPS 203 section 7.2 encapsulation key modulus check. */
-	if (wc_MlKemKey_DecodePublicKey(&periph_mlkem, mlkem_ek, SAP_PQ_MLKEM_EK_LEN) != 0) {
+	psa_set_key_type(&attr, PSA_KEY_TYPE_ML_KEM_PUBLIC_KEY);
+	psa_set_key_bits(&attr, MLKEM_BITS);
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT);
+	psa_set_key_algorithm(&attr, PSA_ALG_ML_KEM);
+	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+	st = psa_import_key(&attr, mlkem_ek, SAP_PQ_MLKEM_EK_LEN, &ek);
+	if (st != PSA_SUCCESS) {
+		LOG_WRN("ML-KEM ek import failed (%d)", st);
 		err = -EBADMSG;
 		goto out;
 	}
 
-	err = x25519_keygen(&periph_x25519, x25519_pub);
-	x_init = true;
+	err = x25519_keygen(&x, x25519_pub);
+	if (err) {
+		goto out;
+	}
+	err = x25519_shared(x, peer_x25519, ikm);
 	if (err) {
 		goto out;
 	}
 
-	err = x25519_shared(&periph_x25519, peer_x25519, ikm);
-	if (err) {
-		goto out;
-	}
-
+	/* Encapsulation performs the FIPS 203 section 7.2 ek modulus check. */
+	psa_reset_key_attributes(&attr);
+	kem_secret_attributes(&attr);
 	t = cyc_now();
-	if (wc_MlKemKey_Encapsulate(&periph_mlkem, mlkem_ct, ikm + SAP_PQ_X25519_LEN, &rng) !=
-	    0) {
-		err = -EIO;
+	st = psa_encapsulate(ek, PSA_ALG_ML_KEM, &attr, &ss, mlkem_ct, SAP_PQ_MLKEM_CT_LEN, &len);
+	metrics.mlkem_encaps_us = cyc_us(t);
+	if (st != PSA_SUCCESS || len != SAP_PQ_MLKEM_CT_LEN) {
+		LOG_WRN("ML-KEM encapsulate failed (%d)", st);
+		err = (st == PSA_ERROR_INVALID_ARGUMENT) ? -EBADMSG : -EIO;
 		goto out;
 	}
-	metrics.mlkem_encaps_us = cyc_us(t);
 	metrics.mlkem_calls++;
+	err = export_secret(&ss, ikm + SAP_PQ_X25519_LEN);
 
 out:
+	destroy(&ss);
+	destroy(&x);
+	destroy(&ek);
 	if (err) {
 		sap_pq_zeroize(ikm, SAP_PQ_IKM_LEN);
 	}
-	if (mlkem_init) {
-		wc_MlKemKey_Free(&periph_mlkem);
-	}
-	if (x_init) {
-		wc_curve25519_free(&periph_x25519);
-	}
-	sap_pq_zeroize(&periph_mlkem, sizeof(periph_mlkem));
-	sap_pq_zeroize(&periph_x25519, sizeof(periph_x25519));
 	k_mutex_unlock(&pq_lock);
 	return err;
 }
@@ -339,39 +363,119 @@ int sap_pq_sha256(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len
 {
 	const uint8_t *parts[] = {a, b, c, d};
 	const size_t lens[] = {a_len, b_len, c_len, d_len};
-	wc_Sha256 sha;
-	int ret;
+	psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
+	psa_status_t st;
+	size_t len = 0;
 
-	ret = wc_InitSha256(&sha);
-	for (size_t i = 0; ret == 0 && i < ARRAY_SIZE(parts); i++) {
+	st = psa_hash_setup(&op, PSA_ALG_SHA_256);
+	for (size_t i = 0; st == PSA_SUCCESS && i < ARRAY_SIZE(parts); i++) {
 		if (parts[i] && lens[i]) {
-			ret = wc_Sha256Update(&sha, parts[i], lens[i]);
+			st = psa_hash_update(&op, parts[i], lens[i]);
 		}
 	}
-	if (ret == 0) {
-		ret = wc_Sha256Final(&sha, out);
+	if (st == PSA_SUCCESS) {
+		st = psa_hash_finish(&op, out, SAP_PQ_HASH_LEN, &len);
 	}
-	wc_Sha256Free(&sha);
+	if (st != PSA_SUCCESS) {
+		(void)psa_hash_abort(&op);
+		return -EIO;
+	}
+	return len == SAP_PQ_HASH_LEN ? 0 : -EIO;
+}
 
-	return ret == 0 ? 0 : -EIO;
+/* HMAC-SHA-256 over the concatenation of up to three parts. */
+static int hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *a, size_t a_len,
+		       const uint8_t *b, size_t b_len, const uint8_t *c, size_t c_len,
+		       uint8_t out[SAP_PQ_HASH_LEN])
+{
+	static const uint8_t zero_key[SAP_PQ_HASH_LEN];
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+	psa_mac_operation_t op = PSA_MAC_OPERATION_INIT;
+	psa_key_id_t id = PSA_KEY_ID_NULL;
+	psa_status_t st;
+	size_t len = 0;
+
+	/* RFC 5869: an absent salt is HashLen zero bytes (PSA rejects empty keys). */
+	if (key_len == 0) {
+		key = zero_key;
+		key_len = sizeof(zero_key);
+	}
+
+	psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+	psa_set_key_bits(&attr, PSA_BYTES_TO_BITS(key_len));
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+	psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+
+	st = psa_import_key(&attr, key, key_len, &id);
+	if (st == PSA_SUCCESS) {
+		st = psa_mac_sign_setup(&op, id, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+	}
+	if (st == PSA_SUCCESS && a_len) {
+		st = psa_mac_update(&op, a, a_len);
+	}
+	if (st == PSA_SUCCESS && b_len) {
+		st = psa_mac_update(&op, b, b_len);
+	}
+	if (st == PSA_SUCCESS && c_len) {
+		st = psa_mac_update(&op, c, c_len);
+	}
+	if (st == PSA_SUCCESS) {
+		st = psa_mac_sign_finish(&op, out, SAP_PQ_HASH_LEN, &len);
+	} else {
+		(void)psa_mac_abort(&op);
+	}
+	destroy(&id);
+
+	return (st == PSA_SUCCESS && len == SAP_PQ_HASH_LEN) ? 0 : -EIO;
 }
 
 int sap_pq_extract(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len,
 		   uint8_t prk[SAP_PQ_HASH_LEN])
 {
-	if (!ikm || !prk) {
+	if (!ikm || !prk || (salt_len && !salt)) {
 		return -EINVAL;
 	}
-	return wc_HKDF_Extract(WC_SHA256, salt, salt_len, ikm, ikm_len, prk) == 0 ? 0 : -EIO;
+	return hmac_sha256(salt, salt_len, ikm, ikm_len, NULL, 0, NULL, 0, prk);
+}
+
+int sap_pq_expand(const uint8_t *prk, size_t prk_len, const uint8_t *info, size_t info_len,
+		  uint8_t *out, size_t out_len)
+{
+	uint8_t t[SAP_PQ_HASH_LEN];
+	size_t t_len = 0;
+	size_t done = 0;
+	int err = 0;
+
+	if (!prk || !out || out_len == 0 || out_len > 255U * SAP_PQ_HASH_LEN ||
+	    (info_len && !info)) {
+		return -EINVAL;
+	}
+
+	for (uint8_t i = 1; done < out_len; i++) {
+		/* T(i) = HMAC(PRK, T(i-1) || info || i) */
+		err = hmac_sha256(prk, prk_len, t, t_len, info, info_len, &i, 1, t);
+		if (err) {
+			break;
+		}
+		t_len = SAP_PQ_HASH_LEN;
+		memcpy(out + done, t, MIN(SAP_PQ_HASH_LEN, out_len - done));
+		done += MIN(SAP_PQ_HASH_LEN, out_len - done);
+	}
+
+	sap_pq_zeroize(t, sizeof(t));
+	if (err) {
+		sap_pq_zeroize(out, out_len);
+	}
+	return err;
 }
 
 int sap_pq_stage(const uint8_t prk[SAP_PQ_HASH_LEN], uint8_t stage,
 		 const uint8_t th[SAP_PQ_HASH_LEN], uint8_t *out, size_t out_len)
 {
 	uint8_t info[sizeof(label_sap3) + 1 + SAP_PQ_HASH_LEN];
-	int ret;
 
-	if (!prk || !th || !out || out_len == 0 || out_len > 255 * SAP_PQ_HASH_LEN) {
+	if (!prk || !th) {
 		return -EINVAL;
 	}
 
@@ -379,26 +483,32 @@ int sap_pq_stage(const uint8_t prk[SAP_PQ_HASH_LEN], uint8_t stage,
 	info[sizeof(label_sap3)] = stage;
 	memcpy(&info[sizeof(label_sap3) + 1], th, SAP_PQ_HASH_LEN);
 
-	ret = wc_HKDF_Expand(WC_SHA256, prk, SAP_PQ_HASH_LEN, info, sizeof(info), out, out_len);
-	return ret == 0 ? 0 : -EIO;
+	return sap_pq_expand(prk, SAP_PQ_HASH_LEN, info, sizeof(info), out, out_len);
 }
 
+/* HKDF(IKM = rk, salt = empty, info = label, out_len); out may alias rk. */
 static int hkdf_label(const uint8_t rk[SAP_PQ_ROOT_KEY_LEN], const char *label, uint8_t *out,
 		      size_t out_len)
 {
+	uint8_t prk[SAP_PQ_HASH_LEN];
 	uint8_t tmp[SAP_PQ_ROOT_KEY_LEN];
-	int ret;
+	int err;
 
 	if (!rk || !out || out_len > sizeof(tmp)) {
 		return -EINVAL;
 	}
-	ret = wc_HKDF(WC_SHA256, rk, SAP_PQ_ROOT_KEY_LEN, NULL, 0, (const byte *)label,
-		      strlen(label), tmp, out_len);
-	if (ret == 0) {
-		memcpy(out, tmp, out_len); /* allows out to alias rk */
+
+	err = sap_pq_extract(NULL, 0, rk, SAP_PQ_ROOT_KEY_LEN, prk);
+	if (!err) {
+		err = sap_pq_expand(prk, sizeof(prk), (const uint8_t *)label, strlen(label), tmp,
+				    out_len);
 	}
+	if (!err) {
+		memcpy(out, tmp, out_len);
+	}
+	sap_pq_zeroize(prk, sizeof(prk));
 	sap_pq_zeroize(tmp, sizeof(tmp));
-	return ret == 0 ? 0 : -EIO;
+	return err;
 }
 
 int sap_pq_rid(const uint8_t rk[SAP_PQ_ROOT_KEY_LEN], uint8_t rid[SAP_PQ_RID_LEN])
@@ -411,38 +521,52 @@ int sap_pq_ratchet(const uint8_t rk[SAP_PQ_ROOT_KEY_LEN], uint8_t next[SAP_PQ_RO
 	return hkdf_label(rk, label_ratchet, next, SAP_PQ_ROOT_KEY_LEN);
 }
 
+static int aes_gcm_key(const uint8_t key[SAP_PQ_AEAD_KEY_LEN], psa_key_id_t *id)
+{
+	psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+
+	psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+	psa_set_key_bits(&attr, SAP_PQ_AEAD_KEY_LEN * 8U);
+	psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+	psa_set_key_algorithm(&attr, PSA_ALG_GCM);
+	psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+
+	return psa_import_key(&attr, key, SAP_PQ_AEAD_KEY_LEN, id) == PSA_SUCCESS ? 0 : -EIO;
+}
+
 int sap_pq_aead_seal(const uint8_t key[SAP_PQ_AEAD_KEY_LEN],
 		     const uint8_t nonce[SAP_PQ_AEAD_NONCE_LEN], const uint8_t *aad,
 		     size_t aad_len, const uint8_t *pt, size_t pt_len, uint8_t *out)
 {
-	Aes aes;
-	int ret;
+	psa_key_id_t id = PSA_KEY_ID_NULL;
+	psa_status_t st;
+	size_t len = 0;
+	int err;
 
 	if (!key || !nonce || !out || (pt_len && !pt) || (aad_len && !aad)) {
 		return -EINVAL;
 	}
 
-	ret = wc_AesInit(&aes, NULL, INVALID_DEVID);
-	if (ret == 0) {
-		ret = wc_AesGcmSetKey(&aes, key, SAP_PQ_AEAD_KEY_LEN);
+	err = aes_gcm_key(key, &id);
+	if (err) {
+		return err;
 	}
-	if (ret == 0) {
-		ret = wc_AesGcmEncrypt(&aes, out, pt, pt_len, nonce, SAP_PQ_AEAD_NONCE_LEN,
-				       out + pt_len, SAP_PQ_AEAD_TAG_LEN, aad, aad_len);
-	}
-	wc_AesFree(&aes);
-	sap_pq_zeroize(&aes, sizeof(aes));
+	st = psa_aead_encrypt(id, PSA_ALG_GCM, nonce, SAP_PQ_AEAD_NONCE_LEN, aad, aad_len, pt,
+			      pt_len, out, pt_len + SAP_PQ_AEAD_TAG_LEN, &len);
+	destroy(&id);
 
-	return ret == 0 ? 0 : -EIO;
+	return (st == PSA_SUCCESS && len == pt_len + SAP_PQ_AEAD_TAG_LEN) ? 0 : -EIO;
 }
 
 int sap_pq_aead_open(const uint8_t key[SAP_PQ_AEAD_KEY_LEN],
 		     const uint8_t nonce[SAP_PQ_AEAD_NONCE_LEN], const uint8_t *aad,
 		     size_t aad_len, const uint8_t *ct, size_t ct_len, uint8_t *out)
 {
+	psa_key_id_t id = PSA_KEY_ID_NULL;
+	psa_status_t st;
 	size_t pt_len;
-	Aes aes;
-	int ret;
+	size_t len = 0;
+	int err;
 
 	if (!key || !nonce || !ct || !out || ct_len < SAP_PQ_AEAD_TAG_LEN ||
 	    (aad_len && !aad)) {
@@ -450,24 +574,19 @@ int sap_pq_aead_open(const uint8_t key[SAP_PQ_AEAD_KEY_LEN],
 	}
 	pt_len = ct_len - SAP_PQ_AEAD_TAG_LEN;
 
-	ret = wc_AesInit(&aes, NULL, INVALID_DEVID);
-	if (ret == 0) {
-		ret = wc_AesGcmSetKey(&aes, key, SAP_PQ_AEAD_KEY_LEN);
+	err = aes_gcm_key(key, &id);
+	if (err) {
+		return err;
 	}
-	if (ret == 0) {
-		ret = wc_AesGcmDecrypt(&aes, out, ct, pt_len, nonce, SAP_PQ_AEAD_NONCE_LEN,
-				       ct + pt_len, SAP_PQ_AEAD_TAG_LEN, aad, aad_len);
-		if (ret == AES_GCM_AUTH_E) {
-			sap_pq_zeroize(out, pt_len);
-			wc_AesFree(&aes);
-			sap_pq_zeroize(&aes, sizeof(aes));
-			return -EBADMSG;
-		}
-	}
-	wc_AesFree(&aes);
-	sap_pq_zeroize(&aes, sizeof(aes));
+	st = psa_aead_decrypt(id, PSA_ALG_GCM, nonce, SAP_PQ_AEAD_NONCE_LEN, aad, aad_len, ct,
+			      ct_len, out, pt_len, &len);
+	destroy(&id);
 
-	if (ret != 0) {
+	if (st == PSA_ERROR_INVALID_SIGNATURE) {
+		sap_pq_zeroize(out, pt_len);
+		return -EBADMSG;
+	}
+	if (st != PSA_SUCCESS || len != pt_len) {
 		sap_pq_zeroize(out, pt_len);
 		return -EIO;
 	}

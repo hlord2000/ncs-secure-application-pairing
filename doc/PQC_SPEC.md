@@ -15,7 +15,7 @@ This specification defines **SAP v3**, a post-quantum upgrade to Nordic's Secure
 2. **128-Bit Post-Quantum Symmetric Security:** Upgrades handshake and application record encryption from AES-128-GCM to **AES-256-GCM**, preserving 128-bit post-quantum confidentiality against Grover's algorithm with zero per-packet PQC overhead beyond the standard 16-byte GCM tag.
 3. **Battery-Optimized Persistent Root-Key Reconnect Ratchet:** Persists a 256-bit post-quantum root key (`RK`) in Zephyr Settings/NVS. Routine reconnects (including across device reboots) execute a **4-message symmetric HKDF ratchet handshake** with **zero ML-KEM or X25519 radio/CPU cost**, rotating `RK` forward on every session for forward secrecy and rotating the resumption ID (`rid`) to prevent passive tracking.
 4. **Pure GATT Chunked Framing:** Adds a lightweight 4-byte GATT fragmentation layer tuned for **BLE 2M PHY + DLE 251 B + ATT MTU ≥ 247 B** (`4 B L2CAP + 3 B ATT + 4 B frag + 240 B payload = 251 B` exact — zero L2CAP fragmentation).
-5. **Zero Heap Fragmentation on Cortex-M33:** Integrates wolfCrypt v5.9.4-stable with `WOLFSSL_NO_MALLOC`, static key objects, and small-memory ML-KEM options, running handshake crypto off the BLE RX thread.
+5. **Crypto backend: PSA Crypto (CRACEN) — current.** All SAP v3 primitives (ML-KEM-768, X25519, SHA-256, HMAC/HKDF, AES-256-GCM) go through PSA Crypto, served on nRF54L15 by Nordic's CRACEN driver (`PSA_WANT_ALG_ML_KEM`, experimental in NCS 3.5.0-preview4). PSA key material uses static key slots (no mbed TLS heap), and handshake crypto runs on a 20 KB SAP RX thread, off the BLE RX thread. The first implementation used wolfCrypt v5.9.4-stable; its measurements are kept below (§3.5, §6, §8.1, §8.2) for comparison, and §3.6 / §8.3 give the PSA results. The switch changed no wire format or key schedule (HKDF outputs are identical; RFC 5869 vectors pass on both), so bonds made under wolfCrypt should resume under PSA; that case was not exercised on hardware (both boards were erased).
 
 ---
 
@@ -68,7 +68,7 @@ We evaluated four architectures for bringing FIPS 203 ML-KEM-768 to nRF54L15 ove
   - Requires custom Zephyr CMake/module packaging and manual integration with PSA RNG/HKDF.
   - No commercial FIPS 140-3 validated module path today (unlike wolfCrypt).
 
-### 3.4 Option D: NCS 3.5-preview4 Experimental Oberon PSA ML-KEM *(Inspected on Disk, Not Selected)*
+### 3.4 Option D: NCS 3.5-preview4 Experimental Oberon PSA ML-KEM *(Deprecated driver; superseded by the CRACEN driver, see §3.6)*
 - Inspection of `modules/crypto/oberon-psa-crypto/drivers/oberon/oberon_ml_kem.c` in NCS v3.5.0-preview4 reveals that while `PSA_NEED_OBERON_ML_KEM_768` (`ocrypto_ml_kem768`) is present in the tree, line 12 explicitly states:
   > `/* This driver implementation of ML-KEM is deprecated. */`
 - Therefore, Nordic's built-in Oberon PSA ML-KEM driver is transitional and not suitable as a stable target today; once Nordic ships a non-deprecated PSA Crypto ML-KEM driver, SAP's `sap_pq_crypto.h` abstraction allows swapping the backend with zero wire-protocol changes.
@@ -79,6 +79,26 @@ For branch `pqc`, **Option A (wolfCrypt v5.9.4-stable + Thumb-2 ASM + PSA ECDSA/
 - **CPU performance is excellent:** With `WOLFSSL_ARMASM_THUMB2` (+6 KB Flash), ML-KEM-768 takes **6.09 ms KeyGen / 6.73 ms Encaps / 8.47 ms Decaps** and X25519 takes **4.97 ms KeyGen / 4.86 ms DH** — **16.6 ms total hybrid crypto** on the battery-powered Peripheral.
 - **Zero heap fragmentation:** `WOLFSSL_NO_MALLOC` keeps crypto heap at **0 B**, with deterministic static `.bss` (`+8.6 KB` for key objects) and peak stack **≤ 6,856 B** (cleanly inside the 8 KB SAP worker thread).
 - **Production migration path:** If a future product requires minimal Flash (eliminating duplicate AES-GCM/SHA-256) or Apache-2.0/MIT licensing, swapping `sap_pq_crypto.c` to `mlkem-native` + Nordic PSA Crypto (or Nordic's future non-deprecated PSA ML-KEM driver) requires **zero changes** to the SAP v3 wire protocol or GATT layer.
+
+### 3.6 Current backend: PSA Crypto with the CRACEN ML-KEM driver *(Selected, 2026-12-03)*
+NCS 3.5.0-preview4 also ships a CRACEN PSA driver for ML-KEM (`nrf_security/src/drivers/cracen/cracenpsa/src/internal/ml_kem/`), which replaces the deprecated Oberon one. `sap_pq_crypto.c` now uses PSA for every primitive and wolfSSL is removed from the build and from `west.yml`.
+
+| nRF54L15 (on target) | PSA / CRACEN (current) | wolfCrypt + Thumb-2 (previous) |
+| --- | ---: | ---: |
+| ML-KEM-768 KeyGen (generate + export `ek`) | 7.1–7.6 ms | 6.1 ms |
+| ML-KEM-768 Encaps (peripheral) | 9.6–9.9 ms | 6.7 ms |
+| ML-KEM-768 Decaps (central) | 19.0–19.7 ms | 8.5 ms |
+| X25519 KeyGen / DH | 1.1 / 1.0 ms | 5.0 / 4.9 ms |
+| Peak handshake stack (central decaps) | 14,840 B | 6,856 B |
+| Third-party crypto library flash | 0 (PSA already linked for ECDSA) | ~54 KB |
+
+Notes:
+- CRACEN stores an ML-KEM key pair as its 64-byte `(d || z)` seed. `psa_generate_key()` takes ~0.2 ms and the K-PKE key generation runs when `ek` is exported; decapsulation re-expands the seed, which is why it is the slowest step.
+- Required configuration (selected by `BT_SAP`): `PSA_WANT_ALG_ML_KEM`, `PSA_WANT_ML_KEM_KEY_SIZE_768`, `PSA_WANT_KEY_TYPE_ML_KEM_KEY_PAIR_GENERATE`/`_EXPORT`, `PSA_WANT_KEY_TYPE_ML_KEM_PUBLIC_KEY`, and **all of** `PSA_WANT_ALG_SHA3_256`, `SHA3_512`, `SHAKE128`, `SHAKE256` (without them the CRACEN ML-KEM driver is not built and the link fails). Exporting `ek` needs `..._KEY_PAIR_EXPORT`.
+- CRACEN does not check the `ek` modulus on import; `psa_encapsulate()` performs the FIPS 203 §7.2 check, so an invalid `ek` fails there.
+- Key storage: the 1,184-byte ML-KEM public key does not fit the 512-byte mbed TLS heap the Bluetooth build enabled (`PSA_ERROR_INSUFFICIENT_MEMORY` on import). The sample uses `CONFIG_MBEDTLS_PSA_STATIC_KEY_SLOTS=y` with 12 slots and no mbed TLS heap (+~12.7 KB RAM).
+- HKDF-SHA-256 is built on PSA HMAC (RFC 5869 test cases 1 and 3 pass on target), so labels and outputs are unchanged.
+- ML-KEM is marked experimental in this NCS preview; production use should wait for Nordic to mark it stable.
 
 ---
 
@@ -290,6 +310,8 @@ ML-KEM-768 polynomial matrices (`k=3`, 256-coeff `int16_t` polynomials) are noto
 5. **Thread Isolation:** Handshake crypto (`bt_sap_start()` / `bt_sap_handle_auth_rx()`) NEVER executes inside the BLE RX thread (`BT_RX_STACK_SIZE`). All auth frames are queued to a dedicated SAP worker/RX thread with an **8,192 B** stack (leaving >1.3 KB margin above the measured 6,856 B peak on Central decaps).
 6. **Hardware Entropy:** wolfCrypt's RNG is wired via `CUSTOM_RAND_GENERATE_BLOCK` (`sap_pq_rand_block`) directly to `psa_generate_random()` backed by nRF54L15's CRACEN TRNG.
 
+7. **PSA backend (current):** the SAP RX thread stack is **20,480 B** in both roles (measured CRACEN peak 14,840 B on central decapsulation, 10,472 B on peripheral encapsulation, 7,336 B central key generation). PSA keys are volatile and destroyed after each operation; the central's ephemeral ML-KEM/X25519 keys live only between CH and PH. `tests/subsys/bluetooth/services/sap/pq_crypto` passes 9/9 on nRF54L15 (native_sim is no longer a target: its PSA has no ML-KEM).
+
 ---
 
 ## 7. Security Analysis & Threat Model
@@ -338,3 +360,22 @@ Captured live over BLE OTA between Board 1 (`1057720622`, Peripheral, `/dev/ttyA
 | **3. Fast Symmetric Ratchet** | Disconnect + Reconnect (`epoch=0`) | **`mlkem_calls=0`**, `tx_chunks=2 rx_chunks=2` (`RC/RP/RF_C/RF_P` = 1 chunk each); **Peripheral `126 ms` / Central `217 ms`**; `pqc-resume-epoch-0` ↔ `ack:pqc-resume-epoch-0` | **PASS** |
 | **4. Negative Tamper Test** | 1-bit flipped AES-256-GCM tag (43 B) | Peripheral: `SAP v3 AES-256-GCM decrypt/auth failed (-77)` → `[HIL] TAMPER_REJECTED ... (-EBADMSG)` & immediate disconnect (`reason 0x05`) | **PASS** |
 | **5. Cross-Reboot ZMS Resume** | `nrfutil device reset` both DKs (no erase) | Booted directly from ZMS (`slot 0 epoch 1` + `+prev` on Peripheral); resumed at **`epoch=1`**, **`mlkem_calls=0`**, all ML-KEM/X25519 timers **`0 us`**, **Peripheral `127 ms` / Central `217 ms`**, `pqc-resume-epoch-1` round-trip + Stage 4 tamper rejection verified | **PASS** |
+
+### 8.3 PSA Crypto (CRACEN) backend — live two-board results
+
+Same boards and demo (both erased, then flashed), PSA backend in place of wolfCrypt:
+
+| Build | FLASH | RAM |
+| --- | ---: | ---: |
+| Peripheral — SAP v3 (PSA/CRACEN, static key slots) | 220,432 B (−19.7 KB vs wolfCrypt) | 101,052 B (+14.6 KB vs wolfCrypt) |
+| Central — SAP v3 (PSA/CRACEN, static key slots) | 236,388 B (−19.7 KB vs wolfCrypt) | 103,172 B (+14.6 KB vs wolfCrypt) |
+
+| Test Stage | Measured | Status |
+| --- | --- | --- |
+| 1. Full hybrid pairing | Central 333 ms (`keygen 7.08 ms`, `decaps 18.98 ms`, X25519 1.11/1.02 ms, `mlkem_calls=2`); Peripheral 236 ms (`encaps 9.61 ms`, X25519 1.12/1.02 ms, `mlkem_calls=1`); chunks C→P 8, P→C 7; RK0 persisted | PASS |
+| 2. Encrypted app traffic | `pqc-full-epoch-0` ↔ `ack:pqc-full-epoch-0` | PASS |
+| 3. Disconnect + resume (epoch 0) | `mlkem_calls=0`; Central 220 ms / Peripheral 131 ms; `pqc-resume-epoch-0` round trip | PASS |
+| 4. Tampered GCM tag | Peripheral `decrypt/auth failed (-77)` → `TAMPER_REJECTED (-EBADMSG)` | PASS |
+| 5. Reset both boards (no erase) | Bonds loaded from ZMS (`epoch 1`, peripheral `+prev`); resumed at epoch 1 with `mlkem_calls=0`, Central 220 ms / Peripheral 131 ms; round trip + tamper rejection again | PASS |
+
+Pairing time is unchanged (~333 ms central) because the radio exchange of the 1,234 B / 1,138 B hellos dominates; the slower CRACEN ML-KEM is offset by the faster hardware X25519.

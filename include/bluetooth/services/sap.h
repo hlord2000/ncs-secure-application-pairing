@@ -196,7 +196,7 @@ int bt_sap_handle_secure_rx(struct bt_sap_session *session, const uint8_t *data,
 int bt_sap_send_secure(struct bt_sap_session *session, uint8_t msg_type, const uint8_t *payload,
 		       size_t len);
 
-/** @brief Read accumulated wolfCrypt PQC timing and call-count diagnostics. */
+/** @brief Read accumulated PQC timing and call-count diagnostics. */
 void bt_sap_get_pq_metrics(struct bt_sap_pq_metrics *out);
 
 /**

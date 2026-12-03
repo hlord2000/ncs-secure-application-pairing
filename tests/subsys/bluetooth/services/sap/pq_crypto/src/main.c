@@ -8,7 +8,8 @@
  * SAP v3 hybrid PQ crypto tests: known-answer tests for HKDF-SHA-256 and
  * AES-256-GCM, hybrid X25519 + ML-KEM-768 agreement, validation failures, the
  * full and resume key schedules, the root-key ratchet and the bond store.
- * On nrf54l15dk it also prints timing and peak stack for the handshake roles.
+ * On nrf54l15dk it also prints timing and peak stack for the handshake roles
+ * (PSA Crypto backend, CRACEN driver).
  */
 
 #include <string.h>
@@ -45,6 +46,27 @@ ZTEST(sap_pq_crypto, test_hkdf_extract_rfc5869)
 		       sizeof(exp));
 	zassert_ok(sap_pq_extract(salt, sizeof(salt), ikm, sizeof(ikm), prk));
 	zassert_mem_equal(prk, exp, sizeof(exp));
+
+	uint8_t info[10], okm[42], exp_okm[42];
+
+	hex_to_bin_str("f0f1f2f3f4f5f6f7f8f9", info, sizeof(info));
+	hex_to_bin_str("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+		       "34007208d5b887185865", exp_okm, sizeof(exp_okm));
+	zassert_ok(sap_pq_expand(prk, sizeof(prk), info, sizeof(info), okm, sizeof(okm)));
+	zassert_mem_equal(okm, exp_okm, sizeof(okm));
+}
+
+/* RFC 5869 test case 3 (empty salt and info), the form used by rid/ratchet. */
+ZTEST(sap_pq_crypto, test_hkdf_empty_salt_rfc5869)
+{
+	uint8_t ikm[22], prk[32], okm[42], exp_okm[42];
+
+	memset(ikm, 0x0b, sizeof(ikm));
+	hex_to_bin_str("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d"
+		       "9d201395faa4b61a96c8", exp_okm, sizeof(exp_okm));
+	zassert_ok(sap_pq_extract(NULL, 0, ikm, sizeof(ikm), prk));
+	zassert_ok(sap_pq_expand(prk, sizeof(prk), NULL, 0, okm, sizeof(okm)));
+	zassert_mem_equal(okm, exp_okm, sizeof(okm));
 }
 
 /* NIST GCM spec test cases 13/14 (AES-256, zero key/IV). */
@@ -216,7 +238,7 @@ ZTEST(sap_pq_crypto, test_ratchet_and_store)
 }
 
 /* Peak stack of each handshake role, measured in a dedicated thread. */
-#define PROBE_STACK 12288
+#define PROBE_STACK 24576
 K_THREAD_STACK_DEFINE(probe_stack, PROBE_STACK);
 static struct k_thread probe_thread;
 static uint8_t g_xc[32], g_xp[32], g_ikm[64];
@@ -254,5 +276,5 @@ ZTEST(sap_pq_crypto, test_stack_usage)
 	TC_PRINT("peak stack: central keygen %zu B, peripheral encaps %zu B, central decaps "
 		 "%zu B\n",
 		 kg, pr, fi);
-	TC_PRINT("static: MlKemKey x2 + curve25519_key x3 in .bss (no heap)\n");
+	TC_PRINT("backend: PSA Crypto (volatile keys, no heap in sap_pq)\n");
 }

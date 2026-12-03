@@ -9,14 +9,14 @@
 
 /**
  * @file
- * @brief SAP v3 hybrid post-quantum primitives and key schedule (wolfCrypt backend).
+ * @brief SAP v3 hybrid post-quantum primitives and key schedule (PSA Crypto backend).
  *
  * Internal to the SAP service, not part of the public API. See doc/PQC_SPEC.md.
  *
  * Primitives: X25519 (RFC 7748), ML-KEM-768 (FIPS 203), SHA-256, HKDF-SHA-256
- * (RFC 5869), AES-256-GCM. All from wolfCrypt, built without heap
- * (WOLFSSL_NO_MALLOC). Randomness comes from psa_generate_random() (CRACEN TRNG
- * on nRF54L15) through CUSTOM_RAND_GENERATE_BLOCK.
+ * (RFC 5869, built on PSA HMAC), AES-256-GCM. All through PSA Crypto; on nRF54L15
+ * the CRACEN driver serves every one of them (ML-KEM is PSA_WANT_ALG_ML_KEM,
+ * marked experimental in NCS 3.5). No heap is used by this module.
  *
  * Key schedule (all concatenations raw bytes, labels ASCII without NUL):
  *
@@ -97,7 +97,7 @@ struct sap_pq_metrics {
 	uint32_t mlkem_calls; /**< Total ML-KEM operations since boot. */
 };
 
-/** @brief Initialize wolfCrypt. Idempotent. Call before anything else. */
+/** @brief Initialize PSA Crypto. Idempotent. Call before anything else. */
 int sap_pq_init(void);
 
 /** @brief Read the metrics accumulated so far. */
@@ -105,8 +105,9 @@ void sap_pq_metrics_get(struct sap_pq_metrics *out);
 
 /*
  * Hybrid key exchange. A single central exchange is in flight at a time
- * (ephemeral keys live in static storage, no heap); the peripheral side is
- * stateless. Calls are serialized internally by a mutex.
+ * (its ephemeral keys are volatile PSA keys held until finish/abort); the
+ * peripheral side is stateless. Calls are serialized internally by a mutex.
+ * Peak stack on nRF54L15 is about 15 KB (CRACEN ML-KEM decapsulation).
  */
 
 /**
@@ -163,6 +164,10 @@ int sap_pq_sha256(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len
 int sap_pq_extract(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len,
 		   uint8_t prk[SAP_PQ_HASH_LEN]);
 
+/** @brief out = HKDF-Expand(prk, info, out_len) (RFC 5869). */
+int sap_pq_expand(const uint8_t *prk, size_t prk_len, const uint8_t *info, size_t info_len,
+		  uint8_t *out, size_t out_len);
+
 /** @brief out = HKDF-Expand(prk, "SAP3" || stage || th32, out_len). */
 int sap_pq_stage(const uint8_t prk[SAP_PQ_HASH_LEN], uint8_t stage,
 		 const uint8_t th[SAP_PQ_HASH_LEN], uint8_t *out, size_t out_len);
@@ -175,13 +180,13 @@ int sap_pq_ratchet(const uint8_t rk[SAP_PQ_ROOT_KEY_LEN], uint8_t next[SAP_PQ_RO
 
 /* AES-256-GCM, 16-byte tag appended to the ciphertext. */
 
-/** @brief Encrypt; @p out receives pt_len + 16 bytes. In-place (out == pt) allowed. */
+/** @brief Encrypt; @p out receives pt_len + 16 bytes. @p out must not overlap @p pt. */
 int sap_pq_aead_seal(const uint8_t key[SAP_PQ_AEAD_KEY_LEN],
 		     const uint8_t nonce[SAP_PQ_AEAD_NONCE_LEN], const uint8_t *aad,
 		     size_t aad_len, const uint8_t *pt, size_t pt_len, uint8_t *out);
 
 /**
- * @brief Decrypt and verify; @p out receives ct_len - 16 bytes. In-place allowed.
+ * @brief Decrypt and verify; @p out receives ct_len - 16 bytes. @p out must not overlap @p ct.
  * @retval -EBADMSG Tag mismatch (output is zeroed).
  */
 int sap_pq_aead_open(const uint8_t key[SAP_PQ_AEAD_KEY_LEN],

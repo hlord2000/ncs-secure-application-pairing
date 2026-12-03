@@ -4,10 +4,6 @@
 # SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
 #
 
-zephyr_include_directories(${CMAKE_CURRENT_SOURCE_DIR})
-
-include(${CMAKE_CURRENT_SOURCE_DIR}/wolfssl_asm.cmake)
-
 zephyr_library()
 zephyr_library_sources(
   sap_crypto.c
@@ -16,4 +12,3 @@ zephyr_library_sources(
   sap_pq_store.c
   sap_service.c
 )
-sap_wolfssl_asm_sources(${ZEPHYR_CURRENT_LIBRARY})
