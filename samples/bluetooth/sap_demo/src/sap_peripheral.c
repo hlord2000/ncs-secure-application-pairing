@@ -17,16 +17,18 @@
 #include <zephyr/sys/printk.h>
 
 #include <bluetooth/services/sap.h>
+#include <bluetooth/services/sap_gatt_frag.h>
 
 #include "demo_protocol.h"
 
 LOG_MODULE_REGISTER(sap_peripheral, CONFIG_BT_SAP_LOG_LEVEL);
 
 #define SAP_ADV_RETRY_DELAY	 K_MSEC(500)
-#define SAP_RX_QUEUE_DEPTH	 4U
-#define SAP_RX_THREAD_STACK_SIZE 2048
+#define SAP_RX_QUEUE_DEPTH	 16U
+#define SAP_RX_THREAD_STACK_SIZE 10240
 #define SAP_RX_THREAD_PRIORITY	 7
 #define SAP_GATT_WRITE_PERM	 BT_GATT_PERM_WRITE
+#define SAP_GATT_TX_RETRIES	 30U
 
 struct sap_rx_item {
 	struct bt_conn *conn;
@@ -47,6 +49,10 @@ static struct bt_sap_context *sap_ctx;
 static struct bt_conn *active_conn;
 static struct bt_sap_session *active_session;
 static struct k_work_delayable advertising_work;
+static struct sap_gatt_reassembler auth_rx;
+static uint8_t auth_rx_buf[SAP_MAX_AUTH_FRAME_LEN];
+static uint32_t tx_chunks;
+static uint32_t rx_chunks;
 static uint8_t local_device_id;
 static bool auth_notify_enabled;
 static bool secure_notify_enabled;
@@ -96,9 +102,11 @@ static struct bt_gatt_attr protected_attrs[] = {
 
 static struct bt_gatt_service protected_svc = BT_GATT_SERVICE(protected_attrs);
 
-static int peripheral_notify_frame(struct bt_sap_session *session, const struct bt_gatt_attr *attr,
+static int peripheral_notify_chunk(struct bt_sap_session *session, const struct bt_gatt_attr *attr,
 				   const uint8_t *data, size_t len)
 {
+	int err = -ENOMEM;
+
 	if (active_conn == NULL || session == NULL || session != active_session) {
 		return -ENOTCONN;
 	}
@@ -107,19 +115,48 @@ static int peripheral_notify_frame(struct bt_sap_session *session, const struct 
 		return -EMSGSIZE;
 	}
 
-	return bt_gatt_notify(active_conn, attr, data, len);
+	for (uint8_t attempt = 0U; attempt < SAP_GATT_TX_RETRIES; attempt++) {
+		err = bt_gatt_notify(active_conn, attr, data, len);
+		if (err != -ENOMEM && err != -EAGAIN) {
+			break;
+		}
+		k_sleep(K_MSEC(5));
+	}
+
+	return err;
+}
+
+static int auth_chunk_tx_cb(void *user_data, const uint8_t *chunk, size_t chunk_len)
+{
+	struct bt_sap_session *session = user_data;
+
+	return peripheral_notify_chunk(session, &sap_svc.attrs[SAP_SVC_ATTR_AUTH_VALUE], chunk,
+				       chunk_len);
 }
 
 static int send_auth(struct bt_sap_session *session, uint8_t msg_type, const uint8_t *data,
 		     size_t len)
 {
-	ARG_UNUSED(msg_type);
+	uint8_t chunks = 0U;
+	uint16_t mtu;
+	int err;
 
 	if (!auth_notify_enabled) {
 		return -EAGAIN;
 	}
 
-	return peripheral_notify_frame(session, &sap_svc.attrs[SAP_SVC_ATTR_AUTH_VALUE], data, len);
+	if (active_conn == NULL) {
+		return -ENOTCONN;
+	}
+
+	mtu = bt_gatt_get_mtu(active_conn);
+	err = sap_gatt_fragment_send(data, len, mtu, auth_chunk_tx_cb, session, &chunks);
+	if (err == 0) {
+		tx_chunks += chunks;
+		LOG_INF("GATT AUTH TX: msg=0x%02x bytes=%zu chunks=%u (mtu=%u)", msg_type, len,
+			chunks, mtu);
+	}
+	return err;
 }
 
 static int send_secure(struct bt_sap_session *session, uint8_t msg_type, const uint8_t *data,
@@ -131,20 +168,35 @@ static int send_secure(struct bt_sap_session *session, uint8_t msg_type, const u
 		return -EAGAIN;
 	}
 
-	return peripheral_notify_frame(session, &sap_svc.attrs[SAP_SVC_ATTR_SECURE_TX_VALUE], data,
+	return peripheral_notify_chunk(session, &sap_svc.attrs[SAP_SVC_ATTR_SECURE_TX_VALUE], data,
 				       len);
 }
 
 static void secure_payload_received(const struct bt_sap_event *event, uint8_t msg_type,
 				    const uint8_t *data, size_t len)
 {
+	char reply[64];
+	int reply_len;
+	int err;
+
 	if (msg_type != SAP_DEMO_MSG_TEXT) {
 		LOG_INF("Secure payload from central %u type=0x%02x len=%zu", event->peer_device_id,
 			msg_type, len);
 		return;
 	}
 
-	LOG_INF("Secure payload from central: %.*s", (int)len, (const char *)data);
+	LOG_INF("[HIL] APP_MSG_RX from central: %.*s", (int)len, (const char *)data);
+
+	if (active_session != NULL) {
+		reply_len = snprintk(reply, sizeof(reply), "ack:%.*s", (int)len,
+				     (const char *)data);
+		LOG_INF("[HIL] APP_MSG_TX: %s", reply);
+		err = bt_sap_send_secure(active_session, SAP_DEMO_MSG_TEXT,
+					 (const uint8_t *)reply, reply_len);
+		if (err != 0) {
+			LOG_ERR("Failed to send encrypted reply (%d)", err);
+		}
+	}
 }
 
 static struct bt_sap_session *session_for_conn(struct bt_conn *conn)
@@ -192,18 +244,37 @@ static void sap_rx_thread(void *p1, void *p2, void *p3)
 	while (true) {
 		struct sap_rx_item item;
 		struct bt_sap_session *session;
-		int err;
+		int err = 0;
 
 		(void)k_msgq_get(&sap_rx_msgq, &item, K_FOREVER);
 
 		session = session_for_conn(item.conn);
 		if (session != NULL) {
-			err = item.secure ? bt_sap_handle_secure_rx(session, item.data, item.len)
-					  : bt_sap_handle_auth_rx(session, item.data, item.len);
-			if (err != 0) {
-				LOG_ERR("SAP %s frame rejected (%d)",
-					item.secure ? "secure" : "auth", err);
-				(void)bt_conn_disconnect(item.conn, BT_HCI_ERR_AUTH_FAIL);
+			if (item.secure) {
+				err = bt_sap_handle_secure_rx(session, item.data, item.len);
+				if (err != 0) {
+					if (err == -EBADMSG) {
+						LOG_ERR("[HIL] TAMPER_REJECTED: AES-256-GCM auth "
+							"tag verification failed (-EBADMSG)");
+					} else {
+						LOG_ERR("SAP secure frame rejected (%d)", err);
+					}
+					(void)bt_conn_disconnect(item.conn, BT_HCI_ERR_AUTH_FAIL);
+				}
+			} else {
+				const uint8_t *frame = NULL;
+				size_t frame_len = 0U;
+
+				rx_chunks++;
+				err = sap_gatt_reassembler_feed(&auth_rx, item.data, item.len,
+								&frame, &frame_len);
+				if (err == 1) {
+					err = bt_sap_handle_auth_rx(session, frame, frame_len);
+				}
+				if (err < 0) {
+					LOG_ERR("SAP auth chunk/frame rejected (%d)", err);
+					(void)bt_conn_disconnect(item.conn, BT_HCI_ERR_AUTH_FAIL);
+				}
 			}
 		}
 
@@ -273,7 +344,7 @@ static ssize_t protected_status_read(struct bt_conn *conn, const struct bt_gatt_
 
 	ARG_UNUSED(attr);
 
-	status_len = snprintk(status, sizeof(status), "peripheral-%u-ready-p1", local_device_id);
+	status_len = snprintk(status, sizeof(status), "peripheral-%u-pqc-ready", local_device_id);
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, status, status_len);
 }
 
@@ -285,7 +356,6 @@ static void protected_service_disable(void)
 
 	(void)bt_gatt_service_unregister(&protected_svc);
 	protected_registered = false;
-	LOG_INF("Protected service unregistered");
 }
 
 static void protected_service_enable(void)
@@ -303,24 +373,6 @@ static void protected_service_enable(void)
 	}
 
 	protected_registered = true;
-	LOG_INF("Protected service registered");
-}
-
-static void send_initial_payload(void)
-{
-	char payload[32];
-	int len;
-	int err;
-
-	if (active_session == NULL) {
-		return;
-	}
-
-	len = snprintk(payload, sizeof(payload), "peripheral-%u-ready-p1", local_device_id);
-	err = bt_sap_send_secure(active_session, SAP_DEMO_MSG_TEXT, payload, len);
-	if (err != 0) {
-		LOG_ERR("Failed to send secure payload (%d)", err);
-	}
 }
 
 static bool sap_event_matches_active_session(const struct bt_sap_event *event)
@@ -331,13 +383,21 @@ static bool sap_event_matches_active_session(const struct bt_sap_event *event)
 
 static void sap_authenticated(const struct bt_sap_event *event)
 {
+	struct bt_sap_pq_metrics m;
+
 	if (!sap_event_matches_active_session(event)) {
 		return;
 	}
 
-	LOG_INF("SAP authenticated with central %u", event->peer_device_id);
+	bt_sap_get_pq_metrics(&m);
+	LOG_INF("[HIL] HANDSHAKE_DONE role=PERIPHERAL mode=%s epoch=%u handshake_ms=%u "
+		"mlkem_calls=%u tx_chunks=%u rx_chunks=%u mlkem_encaps_us=%u "
+		"x25519_keygen_us=%u x25519_shared_us=%u mtu=%u",
+		event->resumed ? "RESUME" : "FULL", event->epoch, event->handshake_ms,
+		event->mlkem_calls, tx_chunks, rx_chunks, m.mlkem_encaps_us, m.x25519_keygen_us,
+		m.x25519_shared_us, active_conn ? bt_gatt_get_mtu(active_conn) : 0U);
+
 	protected_service_enable();
-	send_initial_payload();
 }
 
 static void sap_failed(const struct bt_sap_event *event)
@@ -346,7 +406,7 @@ static void sap_failed(const struct bt_sap_event *event)
 		return;
 	}
 
-	LOG_ERR("SAP authentication failed (%d)", event->reason);
+	LOG_ERR("SAP failed (%d)", event->reason);
 	if (active_conn != NULL) {
 		(void)bt_conn_disconnect(active_conn, BT_HCI_ERR_AUTH_FAIL);
 	}
@@ -359,6 +419,19 @@ static void sap_disconnected(const struct bt_sap_event *event)
 	}
 
 	protected_service_disable();
+}
+
+static void le_phy_updated(struct bt_conn *conn, struct bt_conn_le_phy_info *param)
+{
+	ARG_UNUSED(conn);
+	LOG_INF("[HIL] PHY_UPDATED tx=%u rx=%u (2=2M)", param->tx_phy, param->rx_phy);
+}
+
+static void le_data_len_updated(struct bt_conn *conn, struct bt_conn_le_data_len_info *info)
+{
+	ARG_UNUSED(conn);
+	LOG_INF("[HIL] DLE_UPDATED tx=%u/%u rx=%u/%u", info->tx_max_len, info->tx_max_time,
+		info->rx_max_len, info->rx_max_time);
 }
 
 static void connected(struct bt_conn *conn, uint8_t err)
@@ -375,6 +448,10 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	}
 
 	active_conn = bt_conn_ref(conn);
+	tx_chunks = 0U;
+	rx_chunks = 0U;
+	sap_gatt_reassembler_init(&auth_rx, auth_rx_buf, sizeof(auth_rx_buf));
+
 	active_session = bt_sap_on_connected(sap_ctx, conn);
 	if (active_session == NULL) {
 		LOG_ERR("No SAP session available");
@@ -393,9 +470,10 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 		return;
 	}
 
-	LOG_INF("Central disconnected (reason %u)", reason);
+	LOG_INF("Central disconnected (reason 0x%02x)", reason);
 
 	protected_service_disable();
+	sap_gatt_reassembler_reset(&auth_rx);
 
 	bt_sap_on_disconnected(sap_ctx, conn);
 	active_session = NULL;
@@ -411,6 +489,8 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected = connected,
 	.disconnected = disconnected,
+	.le_phy_updated = le_phy_updated,
+	.le_data_len_updated = le_data_len_updated,
 };
 
 static void advertising_start(void)
@@ -432,7 +512,7 @@ static void advertising_start(void)
 		return;
 	}
 
-	LOG_INF("Advertising started");
+	LOG_INF("Advertising started (SAP v3 PQC)");
 }
 
 static void advertising_work_fn(struct k_work *work)
@@ -463,6 +543,5 @@ int sap_peripheral_run(const struct bt_sap_policy *policy)
 	}
 
 	advertising_start();
-
 	return 0;
 }

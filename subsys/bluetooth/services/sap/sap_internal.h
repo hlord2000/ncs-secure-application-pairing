@@ -12,6 +12,8 @@
 #include <zephyr/bluetooth/conn.h>
 
 #include <bluetooth/services/sap.h>
+#include "sap_pq_crypto.h"
+#include "sap_pq_store.h"
 
 struct sap_session_runtime {
 	struct bt_sap_context *ctx;
@@ -23,30 +25,38 @@ struct sap_session_runtime {
 	bool in_use;
 	bool authenticated_notified;
 	bool transport_busy;
+	bool resumed;
+	bool force_full_pq;
+	uint32_t epoch;
+	int64_t handshake_start_ms;
+	uint32_t handshake_ms;
+	uint32_t mlkem_calls_start;
+	uint32_t mlkem_calls_used;
 };
 
 struct sap_session_auth {
 	struct sap_certificate peer_cert;
-	uint8_t local_nonce[SAP_NONCE_LEN];
-	uint8_t peer_nonce[SAP_NONCE_LEN];
-	uint8_t local_ecdh_public[SAP_ECDH_PUBLIC_KEY_LEN];
-	size_t local_ecdh_public_len;
-	uint8_t peer_ecdh_public[SAP_ECDH_PUBLIC_KEY_LEN];
-	size_t peer_ecdh_public_len;
-	psa_key_id_t local_ecdh_key_id;
-	uint8_t secret[32];
-	uint8_t hello_hash[32];
-	uint8_t transcript_hash[32];
+	uint8_t prk[SAP_PQ_HASH_LEN];
+	uint8_t transcript_hash[SAP_PQ_HASH_LEN];
+	/* Hello frame buffer kept off stack (Central stores CH until PH; Peripheral builds PH). */
+	union {
+		struct sap_msg_central_hello ch;
+		struct sap_msg_peripheral_hello ph;
+	} hello_buf;
+	/* Resumption state. */
+	struct sap_msg_resume_central rc_buf;
+	struct sap_pq_bond resume_bond;
+	bool resume_use_prev;
 };
 
 struct sap_session_secure {
 	bool key_ready;
+	uint8_t tx_key[SAP_PQ_AEAD_KEY_LEN];
+	uint8_t rx_key[SAP_PQ_AEAD_KEY_LEN];
 	uint8_t tx_nonce_base[SAP_AEAD_NONCE_BASE_LEN];
 	uint8_t rx_nonce_base[SAP_AEAD_NONCE_BASE_LEN];
 	uint64_t tx_counter;
 	uint64_t rx_counter;
-	psa_key_id_t aead_key_id;
-	psa_key_id_t rx_aead_key_id;
 };
 
 struct bt_sap_session {

@@ -18,11 +18,12 @@
 
 #include "sap_internal.h"
 #include "sap_crypto.h"
+#include "sap_pq_crypto.h"
+#include "sap_pq_store.h"
 
 LOG_MODULE_REGISTER(sap_service, CONFIG_BT_SAP_LOG_LEVEL);
 
-#define SAP_AEAD_COUNTER_MAX  ((1ULL << 48) - 1ULL)
-
+#define SAP_AEAD_COUNTER_MAX ((1ULL << 48) - 1ULL)
 
 BUILD_ASSERT(CONFIG_BT_SAP_MAX_APP_PAYLOAD_SIZE <= UINT16_MAX,
 	     "SAP application payload size must fit GATT transport length fields");
@@ -53,17 +54,7 @@ struct sap_event_queue {
 static struct bt_sap_context sap_contexts[CONFIG_BT_SAP_MAX_CONTEXTS];
 static K_MUTEX_DEFINE(sap_context_pool_lock);
 
-static int sap_send_central_auth(struct bt_sap_session *session);
-
-static void sap_memzero(void *mem, size_t size)
-{
-	volatile uint8_t *p = mem;
-
-	while (size > 0U) {
-		*p++ = 0U;
-		size--;
-	}
-}
+static int sap_send_central_hello(struct bt_sap_session *s);
 
 static size_t sap_transport_payload_max(const struct bt_sap_session *session)
 {
@@ -93,10 +84,6 @@ static int sap_send_auth_frame(struct bt_sap_session *session, uint8_t msg_type,
 		return -EMSGSIZE;
 	}
 
-	if (sap_transport_payload_max(session) < SAP_MAX_FRAME_LEN) {
-		return -EMSGSIZE;
-	}
-
 	session->runtime.transport_busy = true;
 	err = session->runtime.ctx->callbacks.send_auth(session, msg_type, frame, frame_len);
 	session->runtime.transport_busy = false;
@@ -112,7 +99,7 @@ static int sap_send_secure_frame(struct bt_sap_session *session, uint8_t msg_typ
 		return -EMSGSIZE;
 	}
 
-	if (sap_transport_payload_max(session) < SAP_MAX_FRAME_LEN) {
+	if (sap_transport_payload_max(session) < frame_len) {
 		return -EMSGSIZE;
 	}
 
@@ -134,6 +121,10 @@ static struct bt_sap_event sap_event_snapshot(const struct bt_sap_session *sessi
 		.peer_device_id = session->auth.peer_cert.body.device_id,
 		.peer_group_id = session->auth.peer_cert.body.group_id,
 		.authenticated = session->runtime.state == BT_SAP_STATE_AUTHENTICATED,
+		.resumed = session->runtime.resumed,
+		.epoch = session->runtime.epoch,
+		.handshake_ms = session->runtime.handshake_ms,
+		.mlkem_calls = session->runtime.mlkem_calls_used,
 		.reason = reason,
 	};
 }
@@ -193,6 +184,22 @@ static void sap_event_queue_publish(struct sap_event_queue *queue)
 	queue->count = 0U;
 }
 
+static void sap_wipe_session_secrets(struct bt_sap_session *session)
+{
+	if (session->runtime.role == SAP_ROLE_CENTRAL &&
+	    session->runtime.state == BT_SAP_STATE_WAIT_PERIPHERAL_HELLO) {
+		sap_pq_central_abort();
+	}
+
+	session->secure.key_ready = false;
+	sap_pq_zeroize(session->secure.tx_key, sizeof(session->secure.tx_key));
+	sap_pq_zeroize(session->secure.rx_key, sizeof(session->secure.rx_key));
+	sap_pq_zeroize(session->secure.tx_nonce_base, sizeof(session->secure.tx_nonce_base));
+	sap_pq_zeroize(session->secure.rx_nonce_base, sizeof(session->secure.rx_nonce_base));
+	sap_pq_zeroize(session->auth.prk, sizeof(session->auth.prk));
+	sap_pq_zeroize(&session->auth.resume_bond, sizeof(session->auth.resume_bond));
+}
+
 static void sap_reset_session(struct bt_sap_session *session, struct sap_event_queue *events)
 {
 	if (session->runtime.in_use) {
@@ -200,15 +207,13 @@ static void sap_reset_session(struct bt_sap_session *session, struct sap_event_q
 		sap_event_queue_add(events, session, BT_SAP_EVENT_DISCONNECTED, 0);
 	}
 
-	(void)psa_destroy_key(session->auth.local_ecdh_key_id);
-	(void)psa_destroy_key(session->secure.aead_key_id);
-	(void)psa_destroy_key(session->secure.rx_aead_key_id);
+	sap_wipe_session_secrets(session);
 
 	if (session->runtime.conn != NULL) {
 		bt_conn_unref(session->runtime.conn);
 	}
 
-	memset(session, 0, sizeof(*session));
+	sap_pq_zeroize(session, sizeof(*session));
 }
 
 static void sap_fail(struct bt_sap_session *session, int reason, struct sap_event_queue *events)
@@ -217,30 +222,27 @@ static void sap_fail(struct bt_sap_session *session, int reason, struct sap_even
 		return;
 	}
 
+	sap_wipe_session_secrets(session);
 	session->runtime.state = BT_SAP_STATE_FAILED;
-	session->secure.key_ready = false;
-	(void)psa_destroy_key(session->secure.aead_key_id);
-	(void)psa_destroy_key(session->secure.rx_aead_key_id);
-	session->secure.aead_key_id = 0;
-	session->secure.rx_aead_key_id = 0;
-	sap_memzero(session->auth.secret, sizeof(session->auth.secret));
-	(void)psa_destroy_key(session->auth.local_ecdh_key_id);
-	session->auth.local_ecdh_key_id = 0;
-
 	sap_event_queue_add(events, session, BT_SAP_EVENT_FAILED, reason);
 }
 
 static void sap_notify_authenticated(struct bt_sap_session *session, const char *debug_msg,
 				     struct sap_event_queue *events)
 {
+	struct sap_pq_metrics m;
+	int64_t elapsed;
+
+	sap_pq_metrics_get(&m);
+	elapsed = k_uptime_get() - session->runtime.handshake_start_ms;
+	session->runtime.handshake_ms = (elapsed > 0) ? (uint32_t)elapsed : 0U;
+	session->runtime.mlkem_calls_used = m.mlkem_calls - session->runtime.mlkem_calls_start;
 	session->runtime.state = BT_SAP_STATE_AUTHENTICATED;
 
 	if (debug_msg != NULL) {
-		LOG_DBG("%s", debug_msg);
-	}
-
-	if (session->runtime.authenticated_notified) {
-		return;
+		LOG_INF("%s (resumed=%u epoch=%u ms=%u mlkem_calls=%u)", debug_msg,
+			session->runtime.resumed, session->runtime.epoch,
+			session->runtime.handshake_ms, session->runtime.mlkem_calls_used);
 	}
 
 	session->runtime.authenticated_notified = true;
@@ -270,8 +272,6 @@ int bt_sap_credential_from_bytes(struct bt_sap_device_credential *credential,
 static int sap_verify_certificate(struct bt_sap_session *session,
 				  const struct sap_certificate *cert, uint8_t expected_role_mask)
 {
-	int err;
-
 	if (cert->body.version != SAP_CERT_VERSION) {
 		return -EPROTO;
 	}
@@ -289,11 +289,10 @@ static int sap_verify_certificate(struct bt_sap_session *session,
 		return -EACCES;
 	}
 
-	err = sap_crypto_verify_identity(session->runtime.ctx->policy.ca_public_key,
-					 session->runtime.ctx->policy.ca_public_key_len,
-					 (const uint8_t *)&cert->body, sizeof(cert->body),
-					 cert->ca_signature, sizeof(cert->ca_signature));
-	return err;
+	return sap_crypto_verify_identity(session->runtime.ctx->policy.ca_public_key,
+					  session->runtime.ctx->policy.ca_public_key_len,
+					  (const uint8_t *)&cert->body, sizeof(cert->body),
+					  cert->ca_signature, sizeof(cert->ca_signature));
 }
 
 static void sap_build_nonce(uint8_t *nonce, const uint8_t *base, uint64_t counter)
@@ -306,178 +305,125 @@ static void sap_build_nonce(uint8_t *nonce, const uint8_t *base, uint64_t counte
 	net_buf_simple_add_le48(&buf, counter);
 }
 
-/* Hash chaining uses fixed-size, unambiguous messages. No struct padding is hashed. */
-static int sap_hash_pair(const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len,
-			 uint8_t out[32])
+static int sap_handshake_aead(struct bt_sap_session *s, uint8_t stage, bool encrypt,
+			      const uint8_t *input, size_t input_len, uint8_t *output,
+			      size_t output_size, size_t *output_len)
 {
-	psa_hash_operation_t op = PSA_HASH_OPERATION_INIT;
-	uint8_t hash[32];
-	size_t len;
-	psa_status_t status = psa_hash_setup(&op, PSA_ALG_SHA_256);
-
-	if (status == PSA_SUCCESS) {
-		status = psa_hash_update(&op, a, a_len);
-	}
-	if (status == PSA_SUCCESS) {
-		status = psa_hash_update(&op, b, b_len);
-	}
-	if (status == PSA_SUCCESS) {
-		status = psa_hash_finish(&op, hash, sizeof(hash), &len);
-	}
-	(void)psa_hash_abort(&op);
-	if (status != PSA_SUCCESS || len != sizeof(hash)) {
-		return -EIO;
-	}
-	memcpy(out, hash, sizeof(hash));
-	return 0;
-}
-
-static int sap_generate_hello(struct bt_sap_session *s)
-{
+	uint8_t material[SAP_PQ_STAGE_HS_LEN];
+	uint8_t aad[2 + SAP_PQ_HASH_LEN];
 	int err;
 
-	if (psa_generate_random(s->auth.local_nonce, SAP_NONCE_LEN) != PSA_SUCCESS) {
-		return -EIO;
-	}
-	err = sap_crypto_generate_ecdh_keypair(&s->auth.local_ecdh_key_id);
-	if (err != 0) {
-		return err;
-	}
-	if (psa_export_public_key(s->auth.local_ecdh_key_id, s->auth.local_ecdh_public,
-		SAP_ECDH_PUBLIC_KEY_LEN, &s->auth.local_ecdh_public_len) != PSA_SUCCESS ||
-	    s->auth.local_ecdh_public_len != SAP_ECDH_PUBLIC_KEY_LEN) {
-		return -EIO;
-	}
-	return 0;
-}
-
-static void sap_hello_bytes(const struct bt_sap_session *s, bool local, uint8_t type,
-			    struct sap_msg_hello *hello)
-{
-	hello->version = SAP_VERSION;
-	hello->type = type;
-	memcpy(hello->nonce, local ? s->auth.local_nonce : s->auth.peer_nonce, SAP_NONCE_LEN);
-	memcpy(hello->ecdh_public_key, local ? s->auth.local_ecdh_public :
-		s->auth.peer_ecdh_public, SAP_ECDH_PUBLIC_KEY_LEN);
-}
-
-static int sap_hello_secret(struct bt_sap_session *s)
-{
-	uint8_t transcript[4 + 2 * sizeof(struct sap_msg_hello)];
-	struct sap_msg_hello ch, ph;
-	size_t len;
-	bool central = s->runtime.role == SAP_ROLE_CENTRAL;
-	int err;
-
-	sap_hello_bytes(s, central, SAP_MSG_CENTRAL_HELLO, &ch);
-	sap_hello_bytes(s, !central, SAP_MSG_PERIPHERAL_HELLO, &ph);
-	memcpy(transcript, "SAP2", 4);
-	memcpy(transcript + 4, &ch, sizeof(ch));
-	memcpy(transcript + 4 + sizeof(ch), &ph, sizeof(ph));
-	if (psa_hash_compute(PSA_ALG_SHA_256, transcript, sizeof(transcript),
-		s->auth.hello_hash, 32, &len) != PSA_SUCCESS || len != 32) {
-		return -EIO;
-	}
-	err = psa_raw_key_agreement(PSA_ALG_ECDH, s->auth.local_ecdh_key_id,
-		s->auth.peer_ecdh_public, SAP_ECDH_PUBLIC_KEY_LEN, s->auth.secret,
-		sizeof(s->auth.secret), &len);
-	(void)psa_destroy_key(s->auth.local_ecdh_key_id);
-	s->auth.local_ecdh_key_id = 0;
-	if (err != PSA_SUCCESS || len != sizeof(s->auth.secret)) {
-		return -EIO;
-	}
-	memcpy(s->auth.transcript_hash, s->auth.hello_hash, 32);
-	return 0;
-}
-
-/* RFC 5869 extract/expand; each direction/stage has a distinct info label.
- * Use a fresh key+nonce for each of the four single-use handshake AEAD records.
- */
-static int sap_stage_material(struct bt_sap_session *s, uint8_t stage, uint8_t material[28])
-{
-	uint8_t info[37];
-
-	memcpy(info, "SAP2", 4);
-	info[4] = stage;
-	memcpy(info + 5, s->auth.transcript_hash, 32);
-	return sap_crypto_hkdf_sha256(
-		(struct sap_crypto_const_buffer){s->auth.secret, 32},
-		(struct sap_crypto_const_buffer){s->auth.hello_hash, 32},
-		(struct sap_crypto_const_buffer){info, sizeof(info)},
-		(struct sap_crypto_buffer){material, stage >= 0x80 ? 22 : 28});
-}
-
-static int sap_handshake_aead(struct bt_sap_session *s, uint8_t type, bool encrypt,
-			      const uint8_t *input, size_t input_len,
-			      uint8_t *output, size_t output_size, size_t *output_len)
-{
-	uint8_t material[28], aad[34] = {SAP_VERSION, type};
-	psa_key_id_t key = 0;
-	psa_status_t status;
-	int err = sap_stage_material(s, type, material);
-
+	err = sap_pq_stage(s->auth.prk, stage, s->auth.transcript_hash, material, sizeof(material));
 	if (err != 0) {
 		goto out;
 	}
-	err = sap_crypto_import_aes_gcm_key(material, SAP_AEAD_KEY_LEN, &key);
-	if (err != 0) {
-		goto out;
-	}
-	memcpy(aad + 2, s->auth.transcript_hash, 32);
+
+	aad[0] = SAP_VERSION;
+	aad[1] = stage;
+	memcpy(&aad[2], s->auth.transcript_hash, SAP_PQ_HASH_LEN);
+
 	if (encrypt) {
-		status = psa_aead_encrypt(key, PSA_ALG_GCM, material + 16, 12, aad,
-			sizeof(aad), input, input_len, output, output_size, output_len);
+		if (output_size < input_len + SAP_AEAD_TAG_LEN) {
+			err = -ENOMEM;
+			goto out;
+		}
+		err = sap_pq_aead_seal(material, &material[SAP_PQ_AEAD_KEY_LEN], aad, sizeof(aad),
+				       input, input_len, output);
+		if (err == 0 && output_len != NULL) {
+			*output_len = input_len + SAP_AEAD_TAG_LEN;
+		}
 	} else {
-		status = psa_aead_decrypt(key, PSA_ALG_GCM, material + 16, 12, aad,
-			sizeof(aad), input, input_len, output, output_size, output_len);
+		if (input_len < SAP_AEAD_TAG_LEN ||
+		    output_size < (input_len - SAP_AEAD_TAG_LEN)) {
+			err = -EMSGSIZE;
+			goto out;
+		}
+		err = sap_pq_aead_open(material, &material[SAP_PQ_AEAD_KEY_LEN], aad, sizeof(aad),
+				       input, input_len, output);
+		if (err == 0 && output_len != NULL) {
+			*output_len = input_len - SAP_AEAD_TAG_LEN;
+		} else if (err == -EBADMSG) {
+			err = -EKEYREJECTED;
+		}
 	}
-	err = status == PSA_SUCCESS ? 0 : -EKEYREJECTED;
- out:
-	(void)psa_destroy_key(key);
-	sap_memzero(material, sizeof(material));
+
+out:
+	sap_pq_zeroize(material, sizeof(material));
 	return err;
 }
 
 static size_t sap_identity_transcript(struct bt_sap_session *s, bool central,
 				      const struct sap_certificate *cert, uint8_t *out)
 {
-	const char *label = central ? "SAP2 central" : "SAP2 peripheral";
+	const char *label = central ? "SAP3 central" : "SAP3 peripheral";
 	size_t len = strlen(label);
 
 	memcpy(out, label, len);
-	memcpy(out + len, s->auth.transcript_hash, 32);
-	memcpy(out + len + 32, cert, sizeof(*cert));
-	return len + 32 + sizeof(*cert);
+	memcpy(out + len, s->auth.transcript_hash, SAP_PQ_HASH_LEN);
+	memcpy(out + len + SAP_PQ_HASH_LEN, cert, sizeof(*cert));
+	return len + SAP_PQ_HASH_LEN + sizeof(*cert);
 }
 
 static int sap_derive_session_keys(struct bt_sap_session *s)
 {
-	uint8_t material[28];
-	psa_key_id_t *key;
-	uint8_t *base;
+	uint8_t material[SAP_PQ_STAGE_APP_LEN];
 	int err = 0;
 
-	for (uint8_t direction = 0x80; direction <= 0x81; direction++) {
-		bool tx = (direction == 0x80) == (s->runtime.role == SAP_ROLE_CENTRAL);
+	for (uint8_t direction = SAP_PQ_STAGE_APP_C2P; direction <= SAP_PQ_STAGE_APP_P2C;
+	     direction++) {
+		bool tx = (direction == SAP_PQ_STAGE_APP_C2P) ==
+			  (s->runtime.role == SAP_ROLE_CENTRAL);
+		uint8_t *key = tx ? s->secure.tx_key : s->secure.rx_key;
+		uint8_t *base = tx ? s->secure.tx_nonce_base : s->secure.rx_nonce_base;
 
-		err = sap_stage_material(s, direction, material);
+		err = sap_pq_stage(s->auth.prk, direction, s->auth.transcript_hash, material,
+				   sizeof(material));
 		if (err != 0) {
 			break;
 		}
-		key = tx ? &s->secure.aead_key_id : &s->secure.rx_aead_key_id;
-		base = tx ? s->secure.tx_nonce_base : s->secure.rx_nonce_base;
-		err = sap_crypto_import_aes_gcm_key(material, 16, key);
-		if (err != 0) {
-			break;
-		}
-		memcpy(base, material + 16, SAP_AEAD_NONCE_BASE_LEN);
+		memcpy(key, material, SAP_PQ_AEAD_KEY_LEN);
+		memcpy(base, &material[SAP_PQ_AEAD_KEY_LEN], SAP_AEAD_NONCE_BASE_LEN);
 	}
-	sap_memzero(material, sizeof(material));
+
+	sap_pq_zeroize(material, sizeof(material));
 	if (err == 0) {
 		s->secure.key_ready = true;
-		s->secure.tx_counter = 0;
-		s->secure.rx_counter = 0;
+		s->secure.tx_counter = 0U;
+		s->secure.rx_counter = 0U;
 	}
+	return err;
+}
+
+static int sap_persist_full_root_key(struct bt_sap_session *s)
+{
+	uint8_t rk0[SAP_PQ_ROOT_KEY_LEN];
+	uint8_t peer_id[SAP_PQ_HASH_LEN];
+	struct sap_pq_bond bond;
+	int err;
+
+	err = sap_pq_stage(s->auth.prk, SAP_PQ_STAGE_ROOT, s->auth.transcript_hash, rk0,
+			   sizeof(rk0));
+	if (err != 0) {
+		goto out;
+	}
+
+	err = sap_pq_sha256((const uint8_t *)&s->auth.peer_cert, sizeof(s->auth.peer_cert), NULL,
+			    0U, NULL, 0U, NULL, 0U, peer_id);
+	if (err != 0) {
+		goto out;
+	}
+
+	sap_pq_bond_new(&bond, peer_id, rk0);
+	err = sap_pq_store_save(&bond);
+	if (err != 0) {
+		LOG_WRN("Failed to persist PQ root key (%d)", err);
+	} else {
+		LOG_INF("Persisted SAP v3 PQ root key RK0 (epoch=0)");
+	}
+
+out:
+	sap_pq_zeroize(rk0, sizeof(rk0));
+	sap_pq_zeroize(&bond, sizeof(bond));
 	return err;
 }
 
@@ -487,9 +433,8 @@ static int sap_encrypt_internal(struct bt_sap_session *session, uint8_t msg_type
 {
 	struct net_buf_simple frame;
 	uint8_t nonce[SAP_AEAD_NONCE_LEN];
-	size_t cipher_len;
 	uint8_t *ciphertext;
-	psa_status_t status;
+	int err;
 
 	if (!session->secure.key_ready) {
 		return -EACCES;
@@ -511,16 +456,14 @@ static int sap_encrypt_internal(struct bt_sap_session *session, uint8_t msg_type
 	sap_build_nonce(nonce, session->secure.tx_nonce_base, counter);
 
 	ciphertext = net_buf_simple_add(&frame, payload.len + SAP_AEAD_TAG_LEN);
-	status = psa_aead_encrypt(session->secure.aead_key_id, PSA_ALG_GCM, nonce, sizeof(nonce),
-				  frame.data, sizeof(struct sap_secure_header), payload.data,
-				  payload.len, ciphertext, payload.len + SAP_AEAD_TAG_LEN,
-				  &cipher_len);
-	if (status != PSA_SUCCESS || cipher_len != payload.len + SAP_AEAD_TAG_LEN) {
+	err = sap_pq_aead_seal(session->secure.tx_key, nonce, frame.data,
+			       sizeof(struct sap_secure_header), payload.data, payload.len,
+			       ciphertext);
+	if (err != 0) {
 		return -EIO;
 	}
 
-	*out_len = sizeof(struct sap_secure_header) + cipher_len;
-
+	*out_len = sizeof(struct sap_secure_header) + payload.len + SAP_AEAD_TAG_LEN;
 	return 0;
 }
 
@@ -529,32 +472,38 @@ static int sap_decrypt_internal(struct bt_sap_session *session, const uint8_t *d
 {
 	uint8_t nonce[SAP_AEAD_NONCE_LEN];
 	uint64_t counter;
-	psa_status_t status;
+	size_t ct_len;
+	int err;
 
 	if (len < sizeof(struct sap_secure_header) + SAP_AEAD_TAG_LEN) {
 		return -EMSGSIZE;
 	}
 
-	*msg_type = data[1];
-	counter = sys_get_le48(&data[2]);
-
 	if (data[0] != SAP_VERSION) {
 		return -EPROTO;
 	}
+
+	*msg_type = data[1];
+	counter = sys_get_le48(&data[2]);
 
 	if (counter != session->secure.rx_counter) {
 		return -EACCES;
 	}
 
-	sap_build_nonce(nonce, session->secure.rx_nonce_base, counter);
-	status = psa_aead_decrypt(session->secure.rx_aead_key_id, PSA_ALG_GCM, nonce, sizeof(nonce),
-				  data, sizeof(struct sap_secure_header),
-				  &data[sizeof(struct sap_secure_header)],
-				  len - sizeof(struct sap_secure_header), out, out_size, out_len);
-	if (status != PSA_SUCCESS) {
-		return -EIO;
+	ct_len = len - sizeof(struct sap_secure_header);
+	if (out_size < ct_len - SAP_AEAD_TAG_LEN) {
+		return -ENOMEM;
 	}
 
+	sap_build_nonce(nonce, session->secure.rx_nonce_base, counter);
+	err = sap_pq_aead_open(session->secure.rx_key, nonce, data,
+			       sizeof(struct sap_secure_header),
+			       &data[sizeof(struct sap_secure_header)], ct_len, out);
+	if (err != 0) {
+		return (err == -EBADMSG) ? -EBADMSG : -EIO;
+	}
+
+	*out_len = ct_len - SAP_AEAD_TAG_LEN;
 	session->secure.rx_counter++;
 	return 0;
 }
@@ -603,6 +552,12 @@ int bt_sap_init(struct bt_sap_context **ctx_out, enum sap_role role,
 		return -EIO;
 	}
 
+	err = sap_pq_store_init();
+	if (err != 0) {
+		LOG_ERR("SAP PQ store init failed (%d)", err);
+		return err;
+	}
+
 	k_mutex_lock(&sap_context_pool_lock, K_FOREVER);
 	for (size_t i = 0U; i < ARRAY_SIZE(sap_contexts); i++) {
 		if (!sap_contexts[i].in_use) {
@@ -635,7 +590,6 @@ int bt_sap_init(struct bt_sap_context **ctx_out, enum sap_role role,
 	}
 
 	*ctx_out = ctx;
-
 	return 0;
 }
 
@@ -646,7 +600,6 @@ void bt_sap_uninit(struct bt_sap_context *ctx)
 		.events = event_storage,
 		.capacity = ARRAY_SIZE(event_storage),
 	};
-	size_t i;
 
 	if (ctx == NULL) {
 		return;
@@ -654,7 +607,7 @@ void bt_sap_uninit(struct bt_sap_context *ctx)
 
 	k_mutex_lock(&ctx->lock, K_FOREVER);
 
-	for (i = 0; i < ARRAY_SIZE(ctx->sessions); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ctx->sessions); i++) {
 		sap_reset_session(&ctx->sessions[i], &events);
 	}
 
@@ -672,14 +625,12 @@ void bt_sap_uninit(struct bt_sap_context *ctx)
 
 struct bt_sap_session *bt_sap_on_connected(struct bt_sap_context *ctx, struct bt_conn *conn)
 {
-	size_t i;
-
 	if (ctx == NULL || conn == NULL) {
 		return NULL;
 	}
 
 	k_mutex_lock(&ctx->lock, K_FOREVER);
-	for (i = 0; i < ARRAY_SIZE(ctx->sessions); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ctx->sessions); i++) {
 		if (!ctx->sessions[i].runtime.in_use) {
 			ctx->sessions[i].runtime.ctx = ctx;
 			ctx->sessions[i].runtime.conn = bt_conn_ref(conn);
@@ -700,7 +651,7 @@ struct bt_sap_session *bt_sap_on_connected(struct bt_sap_context *ctx, struct bt
 static struct bt_sap_session *sap_session_from_conn_unlocked(struct bt_sap_context *ctx,
 							     struct bt_conn *conn)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(ctx->sessions); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ctx->sessions); i++) {
 		if (ctx->sessions[i].runtime.in_use && (ctx->sessions[i].runtime.conn == conn)) {
 			return &ctx->sessions[i];
 		}
@@ -766,6 +717,85 @@ void bt_sap_session_set_user_data(struct bt_sap_session *session, void *user_dat
 	k_mutex_unlock(&ctx->lock);
 }
 
+static int sap_send_central_hello(struct bt_sap_session *s)
+{
+	struct sap_msg_central_hello *ch = &s->auth.hello_buf.ch;
+	int err;
+
+	ch->version = SAP_VERSION;
+	ch->type = SAP_MSG_CENTRAL_HELLO;
+
+	err = sap_pq_random(ch->nonce, SAP_NONCE_LEN);
+	if (err != 0) {
+		return err;
+	}
+
+	err = sap_pq_central_keygen(ch->x25519_public_key, ch->mlkem_ek);
+	if (err != 0) {
+		return err;
+	}
+
+	s->runtime.resumed = false;
+	s->runtime.epoch = 0U;
+	s->runtime.state = BT_SAP_STATE_WAIT_PERIPHERAL_HELLO;
+
+	return sap_send_auth_frame(s, SAP_MSG_CENTRAL_HELLO, (const uint8_t *)ch, sizeof(*ch));
+}
+
+static int sap_send_resume_central(struct bt_sap_session *s, const struct sap_pq_bond *bond)
+{
+	struct sap_msg_resume_central *rc = &s->auth.rc_buf;
+	int err;
+
+	rc->version = SAP_VERSION;
+	rc->type = SAP_MSG_RESUME_CENTRAL;
+
+	err = sap_pq_rid(bond->rk, rc->rid);
+	if (err != 0) {
+		return err;
+	}
+
+	sys_put_le32(bond->epoch, rc->epoch_le);
+	err = sap_pq_random(rc->nonce, SAP_NONCE_LEN);
+	if (err != 0) {
+		return err;
+	}
+
+	s->auth.resume_bond = *bond;
+	s->runtime.resumed = true;
+	s->runtime.epoch = bond->epoch;
+	s->runtime.state = BT_SAP_STATE_WAIT_RESUME_PERIPHERAL;
+
+	LOG_INF("SAP v3 fast symmetric resume start (epoch=%u, 0 ML-KEM)", bond->epoch);
+	return sap_send_auth_frame(s, SAP_MSG_RESUME_CENTRAL, (const uint8_t *)rc, sizeof(*rc));
+}
+
+static int sap_begin_central_handshake(struct bt_sap_session *s, bool force_full)
+{
+	struct sap_pq_metrics m;
+	struct sap_pq_bond bond;
+	int err;
+
+	sap_pq_metrics_get(&m);
+	s->runtime.handshake_start_ms = k_uptime_get();
+	s->runtime.mlkem_calls_start = m.mlkem_calls;
+	s->runtime.force_full_pq = force_full;
+
+	if (!force_full && sap_pq_store_get(0, &bond) == 0) {
+		if (bond.epoch < CONFIG_BT_SAP_PQ_MAX_RESUME_EPOCHS) {
+			err = sap_send_resume_central(s, &bond);
+			sap_pq_zeroize(&bond, sizeof(bond));
+			return err;
+		}
+		LOG_INF("SAP v3 periodic PQ rekey triggered (epoch=%u >= max=%u)", bond.epoch,
+			CONFIG_BT_SAP_PQ_MAX_RESUME_EPOCHS);
+		sap_pq_zeroize(&bond, sizeof(bond));
+	}
+
+	LOG_INF("SAP v3 full Hybrid X25519+ML-KEM-768 handshake start");
+	return sap_send_central_hello(s);
+}
+
 int bt_sap_start(struct bt_sap_session *session)
 {
 	struct sap_event_publication event_storage[1];
@@ -803,7 +833,7 @@ int bt_sap_start(struct bt_sap_session *session)
 		goto out;
 	}
 
-	err = sap_send_central_auth(session);
+	err = sap_begin_central_handshake(session, false);
 	if (err != 0) {
 		sap_fail(session, err, &events);
 	}
@@ -814,164 +844,273 @@ out:
 	return err;
 }
 
-static int sap_send_hello(struct bt_sap_session *s, uint8_t type)
+int bt_sap_request_pq_rekey(struct bt_sap_session *session)
 {
-	struct sap_msg_hello hello;
+	struct sap_event_publication event_storage[1];
+	struct sap_event_queue events = {
+		.events = event_storage,
+		.capacity = ARRAY_SIZE(event_storage),
+	};
+	struct bt_sap_context *ctx;
+	int err;
 
-	sap_hello_bytes(s, true, type, &hello);
-	return sap_send_auth_frame(s, type, (const uint8_t *)&hello, sizeof(hello));
-}
-
-/* Historical internal name retained for bt_sap_start: v2 starts with a hello. */
-static int sap_send_central_auth(struct bt_sap_session *s)
-{
-	int err = sap_generate_hello(s);
-
-	if (err == 0) {
-		s->runtime.state = BT_SAP_STATE_WAIT_PERIPHERAL_HELLO;
-		err = sap_send_hello(s, SAP_MSG_CENTRAL_HELLO);
+	if (session == NULL || session->runtime.ctx == NULL) {
+		return -EINVAL;
 	}
+
+	ctx = session->runtime.ctx;
+	k_mutex_lock(&ctx->lock, K_FOREVER);
+
+	if (session->runtime.ctx != ctx) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	if (session->runtime.transport_busy) {
+		err = -EBUSY;
+		goto out;
+	}
+
+	if (session->runtime.role != SAP_ROLE_CENTRAL) {
+		err = -ENOTSUP;
+		goto out;
+	}
+
+	if (session->runtime.state != BT_SAP_STATE_IDLE &&
+	    session->runtime.state != BT_SAP_STATE_AUTHENTICATED) {
+		err = -EPROTO;
+		goto out;
+	}
+
+	sap_wipe_session_secrets(session);
+	session->runtime.state = BT_SAP_STATE_IDLE;
+	err = sap_begin_central_handshake(session, true);
+	if (err != 0) {
+		sap_fail(session, err, &events);
+	}
+
+out:
+	k_mutex_unlock(&ctx->lock);
+	sap_event_queue_publish(&events);
 	return err;
 }
 
 static int sap_send_identity(struct bt_sap_session *s, bool central)
 {
 	struct sap_auth_plaintext plain;
-	struct sap_msg_auth frame = { .version = SAP_VERSION,
-		.type = central ? SAP_MSG_CENTRAL_AUTH : SAP_MSG_PERIPHERAL_AUTH };
-	uint8_t transcript[180];
+	struct sap_msg_auth frame = {
+		.version = SAP_VERSION,
+		.type = central ? SAP_MSG_CENTRAL_AUTH : SAP_MSG_PERIPHERAL_AUTH,
+	};
+	uint8_t transcript[184];
 	size_t len, sig_len, cipher_len;
 	int err;
 
 	plain.cert = s->runtime.ctx->policy.local_credential->cert;
 	len = sap_identity_transcript(s, central, &plain.cert, transcript);
 	err = sap_crypto_sign_identity(s->runtime.ctx->local_sign_key_id, transcript, len,
-		plain.signature, sizeof(plain.signature), &sig_len);
+				       plain.signature, sizeof(plain.signature), &sig_len);
 	if (err != 0 || sig_len != sizeof(plain.signature)) {
 		err = -EIO;
 		goto out;
 	}
-	err = sap_handshake_aead(s, frame.type, true, (const uint8_t *)&plain,
-		sizeof(plain), frame.ciphertext, sizeof(frame.ciphertext), &cipher_len);
+
+	err = sap_handshake_aead(s, frame.type, true, (const uint8_t *)&plain, sizeof(plain),
+				 frame.ciphertext, sizeof(frame.ciphertext), &cipher_len);
 	if (err != 0 || cipher_len != sizeof(frame.ciphertext)) {
 		err = -EIO;
 		goto out;
 	}
-	err = sap_hash_pair(s->auth.transcript_hash, 32, (const uint8_t *)&plain,
-		sizeof(plain), s->auth.transcript_hash);
+
+	err = sap_pq_sha256(s->auth.transcript_hash, SAP_PQ_HASH_LEN, (const uint8_t *)&plain,
+			    sizeof(plain), NULL, 0U, NULL, 0U, s->auth.transcript_hash);
 	if (err != 0) {
 		goto out;
 	}
-	s->runtime.state = central ? BT_SAP_STATE_WAIT_PERIPHERAL_AUTH :
-		BT_SAP_STATE_WAIT_CENTRAL_FINISHED;
+
+	s->runtime.state = central ? BT_SAP_STATE_WAIT_PERIPHERAL_AUTH
+				   : BT_SAP_STATE_WAIT_CENTRAL_FINISHED;
 	err = sap_send_auth_frame(s, frame.type, (const uint8_t *)&frame, sizeof(frame));
- out:
-	sap_memzero(&plain, sizeof(plain));
-	sap_memzero(transcript, sizeof(transcript));
+
+out:
+	sap_pq_zeroize(&plain, sizeof(plain));
+	sap_pq_zeroize(transcript, sizeof(transcript));
 	return err;
-}
-
-static int sap_handle_hello(struct bt_sap_session *s, uint8_t type, struct net_buf_simple *msg)
-{
-	bool central = s->runtime.role == SAP_ROLE_CENTRAL;
-	int err;
-
-	if (msg->len != sizeof(struct sap_msg_hello) - 2 ||
-	    (central && (type != SAP_MSG_PERIPHERAL_HELLO ||
-			 s->runtime.state != BT_SAP_STATE_WAIT_PERIPHERAL_HELLO)) ||
-	    (!central && (type != SAP_MSG_CENTRAL_HELLO ||
-			  s->runtime.state != BT_SAP_STATE_IDLE))) {
-		return -EPROTO;
-	}
-	memcpy(s->auth.peer_nonce, net_buf_simple_pull_mem(msg, SAP_NONCE_LEN), SAP_NONCE_LEN);
-	memcpy(s->auth.peer_ecdh_public, net_buf_simple_pull_mem(msg, SAP_ECDH_PUBLIC_KEY_LEN),
-		SAP_ECDH_PUBLIC_KEY_LEN);
-	s->auth.peer_ecdh_public_len = SAP_ECDH_PUBLIC_KEY_LEN;
-	if (!central) {
-		err = sap_generate_hello(s);
-		if (err != 0) {
-			return err;
-		}
-	}
-	err = sap_hello_secret(s);
-	if (err != 0) {
-		return err;
-	}
-	if (central) {
-		return sap_send_identity(s, true);
-	}
-	s->runtime.state = BT_SAP_STATE_WAIT_CENTRAL_AUTH;
-	return sap_send_hello(s, SAP_MSG_PERIPHERAL_HELLO);
 }
 
 static int sap_send_finished(struct bt_sap_session *s, uint8_t type)
 {
-	struct sap_msg_finished frame = {.version = SAP_VERSION, .type = type};
+	struct sap_msg_finished frame = {
+		.version = SAP_VERSION,
+		.type = type,
+	};
 	size_t len;
-	int err = sap_handshake_aead(s, type, true, NULL, 0, frame.tag, sizeof(frame.tag), &len);
+	int err;
 
+	err = sap_handshake_aead(s, type, true, NULL, 0U, frame.tag, sizeof(frame.tag), &len);
 	if (err != 0 || len != sizeof(frame.tag)) {
 		return -EIO;
 	}
+
 	return sap_send_auth_frame(s, type, (const uint8_t *)&frame, sizeof(frame));
 }
 
-static int sap_handle_identity(struct bt_sap_session *s, uint8_t type,
-			       const uint8_t *data, size_t len)
+static int sap_handle_central_hello(struct bt_sap_session *s, const uint8_t *data, size_t len)
 {
-	bool central = s->runtime.role == SAP_ROLE_CENTRAL;
+	const struct sap_msg_central_hello *ch = (const struct sap_msg_central_hello *)data;
+	struct sap_msg_peripheral_hello *ph = &s->auth.hello_buf.ph;
+	struct sap_pq_metrics m;
+	uint8_t ikm[SAP_PQ_IKM_LEN];
+	uint8_t t0[SAP_PQ_HASH_LEN];
+	int err;
+
+	if (s->runtime.role != SAP_ROLE_PERIPHERAL || len != sizeof(*ch) ||
+	    (s->runtime.state != BT_SAP_STATE_IDLE &&
+	     s->runtime.state != BT_SAP_STATE_AUTHENTICATED)) {
+		return -EPROTO;
+	}
+
+	if (s->runtime.state == BT_SAP_STATE_AUTHENTICATED) {
+		sap_wipe_session_secrets(s);
+	}
+
+	sap_pq_metrics_get(&m);
+	s->runtime.handshake_start_ms = k_uptime_get();
+	s->runtime.mlkem_calls_start = m.mlkem_calls;
+	s->runtime.resumed = false;
+	s->runtime.epoch = 0U;
+
+	ph->version = SAP_VERSION;
+	ph->type = SAP_MSG_PERIPHERAL_HELLO;
+
+	err = sap_pq_random(ph->nonce, SAP_NONCE_LEN);
+	if (err != 0) {
+		return err;
+	}
+
+	err = sap_pq_peripheral_respond(ch->x25519_public_key, ch->mlkem_ek,
+					ph->x25519_public_key, ph->mlkem_ct, ikm);
+	if (err != 0) {
+		sap_pq_zeroize(ikm, sizeof(ikm));
+		return (err == -EBADMSG) ? -EKEYREJECTED : err;
+	}
+
+	err = sap_pq_sha256((const uint8_t *)"SAP3", 4U, data, len, (const uint8_t *)ph,
+			    sizeof(*ph), NULL, 0U, t0);
+	if (err != 0) {
+		sap_pq_zeroize(ikm, sizeof(ikm));
+		return err;
+	}
+
+	err = sap_pq_extract(t0, sizeof(t0), ikm, sizeof(ikm), s->auth.prk);
+	sap_pq_zeroize(ikm, sizeof(ikm));
+	if (err != 0) {
+		return err;
+	}
+
+	memcpy(s->auth.transcript_hash, t0, sizeof(t0));
+	s->runtime.state = BT_SAP_STATE_WAIT_CENTRAL_AUTH;
+
+	return sap_send_auth_frame(s, SAP_MSG_PERIPHERAL_HELLO, (const uint8_t *)ph, sizeof(*ph));
+}
+
+static int sap_handle_peripheral_hello(struct bt_sap_session *s, const uint8_t *data, size_t len)
+{
+	const struct sap_msg_peripheral_hello *ph = (const struct sap_msg_peripheral_hello *)data;
+	uint8_t ikm[SAP_PQ_IKM_LEN];
+	uint8_t t0[SAP_PQ_HASH_LEN];
+	int err;
+
+	if (s->runtime.role != SAP_ROLE_CENTRAL || len != sizeof(*ph) ||
+	    s->runtime.state != BT_SAP_STATE_WAIT_PERIPHERAL_HELLO) {
+		return -EPROTO;
+	}
+
+	err = sap_pq_central_finish(ph->x25519_public_key, ph->mlkem_ct, ikm);
+	if (err != 0) {
+		sap_pq_zeroize(ikm, sizeof(ikm));
+		return (err == -EBADMSG) ? -EKEYREJECTED : err;
+	}
+
+	err = sap_pq_sha256((const uint8_t *)"SAP3", 4U, (const uint8_t *)&s->auth.hello_buf.ch,
+			    sizeof(s->auth.hello_buf.ch), data, len, NULL, 0U, t0);
+	if (err != 0) {
+		sap_pq_zeroize(ikm, sizeof(ikm));
+		return err;
+	}
+
+	err = sap_pq_extract(t0, sizeof(t0), ikm, sizeof(ikm), s->auth.prk);
+	sap_pq_zeroize(ikm, sizeof(ikm));
+	if (err != 0) {
+		return err;
+	}
+
+	memcpy(s->auth.transcript_hash, t0, sizeof(t0));
+	return sap_send_identity(s, true);
+}
+
+static int sap_handle_identity(struct bt_sap_session *s, uint8_t type, const uint8_t *data,
+			       size_t len)
+{
+	bool central = (s->runtime.role == SAP_ROLE_CENTRAL);
 	struct sap_auth_plaintext plain;
-	uint8_t transcript[180];
+	uint8_t transcript[184];
 	size_t plain_len, sign_len;
 	int err;
 
 	if (len != sizeof(struct sap_msg_auth) ||
 	    (central && (type != SAP_MSG_PERIPHERAL_AUTH ||
 			 s->runtime.state != BT_SAP_STATE_WAIT_PERIPHERAL_AUTH)) ||
-	    (!central && (type != SAP_MSG_CENTRAL_AUTH ||
-			  s->runtime.state != BT_SAP_STATE_WAIT_CENTRAL_AUTH))) {
+	    (!central &&
+	     (type != SAP_MSG_CENTRAL_AUTH || s->runtime.state != BT_SAP_STATE_WAIT_CENTRAL_AUTH))) {
 		return -EPROTO;
 	}
-	err = sap_handshake_aead(s, type, false, data + 2, len - 2, (uint8_t *)&plain,
-		sizeof(plain), &plain_len);
+
+	err = sap_handshake_aead(s, type, false, data + 2U, len - 2U, (uint8_t *)&plain,
+				 sizeof(plain), &plain_len);
 	if (err != 0 || plain_len != sizeof(plain)) {
 		err = -EKEYREJECTED;
 		goto out;
 	}
+
 	err = sap_verify_certificate(s, &plain.cert,
-		central ? SAP_ROLE_MASK_PERIPHERAL : SAP_ROLE_MASK_CENTRAL);
+				     central ? SAP_ROLE_MASK_PERIPHERAL : SAP_ROLE_MASK_CENTRAL);
 	if (err != 0) {
 		goto out;
 	}
+
 	sign_len = sap_identity_transcript(s, !central, &plain.cert, transcript);
 	err = sap_crypto_verify_identity(plain.cert.body.public_key, SAP_IDENTITY_PUBLIC_KEY_LEN,
-		transcript, sign_len, plain.signature, sizeof(plain.signature));
+					 transcript, sign_len, plain.signature,
+					 sizeof(plain.signature));
 	if (err != 0) {
 		goto out;
 	}
+
 	s->auth.peer_cert = plain.cert;
-	err = sap_hash_pair(s->auth.transcript_hash, 32, (const uint8_t *)&plain,
-		sizeof(plain), s->auth.transcript_hash);
+	err = sap_pq_sha256(s->auth.transcript_hash, SAP_PQ_HASH_LEN, (const uint8_t *)&plain,
+			    sizeof(plain), NULL, 0U, NULL, 0U, s->auth.transcript_hash);
 	if (err != 0) {
 		goto out;
 	}
+
 	if (central) {
 		s->runtime.state = BT_SAP_STATE_WAIT_PERIPHERAL_FINISHED;
 		err = sap_send_finished(s, SAP_MSG_CENTRAL_FINISHED);
 	} else {
-		/* Privacy gate: only a fresh, CA-authorized signature reaches this point. */
 		err = sap_send_identity(s, false);
 	}
- out:
-	sap_memzero(&plain, sizeof(plain));
-	sap_memzero(transcript, sizeof(transcript));
+
+out:
+	sap_pq_zeroize(&plain, sizeof(plain));
+	sap_pq_zeroize(transcript, sizeof(transcript));
 	return err;
 }
 
-static int sap_handle_finished(struct bt_sap_session *s, uint8_t type,
-			       const uint8_t *data, size_t len, struct sap_event_queue *events)
+static int sap_handle_finished(struct bt_sap_session *s, uint8_t type, const uint8_t *data,
+			       size_t len, struct sap_event_queue *events)
 {
-	bool central = s->runtime.role == SAP_ROLE_CENTRAL;
+	bool central = (s->runtime.role == SAP_ROLE_CENTRAL);
 	uint8_t unused[1];
 	size_t plain_len;
 	int err;
@@ -983,23 +1122,211 @@ static int sap_handle_finished(struct bt_sap_session *s, uint8_t type,
 			  s->runtime.state != BT_SAP_STATE_WAIT_CENTRAL_FINISHED))) {
 		return -EPROTO;
 	}
-	err = sap_handshake_aead(s, type, false, data + 2, len - 2, unused, sizeof(unused),
-		&plain_len);
-	if (err != 0 || plain_len != 0) {
+
+	err = sap_handshake_aead(s, type, false, data + 2U, len - 2U, unused, sizeof(unused),
+				 &plain_len);
+	if (err != 0 || plain_len != 0U) {
 		return -EKEYREJECTED;
 	}
+
 	err = sap_derive_session_keys(s);
 	if (err != 0) {
 		return err;
 	}
+
+	(void)sap_persist_full_root_key(s);
+
 	if (!central) {
 		err = sap_send_finished(s, SAP_MSG_PERIPHERAL_FINISHED);
 		if (err != 0) {
 			return err;
 		}
 	}
-	sap_memzero(s->auth.secret, sizeof(s->auth.secret));
-	sap_notify_authenticated(s, "SAP v2 mutually confirmed", events);
+
+	sap_pq_zeroize(s->auth.prk, sizeof(s->auth.prk));
+	sap_notify_authenticated(s, "SAP v3 full Hybrid PQ mutually confirmed", events);
+	return 0;
+}
+
+static int sap_send_resume_reject(struct bt_sap_session *s, uint8_t reason)
+{
+	struct sap_msg_resume_reject rej = {
+		.version = SAP_VERSION,
+		.type = SAP_MSG_RESUME_REJECT,
+		.reason = reason,
+	};
+
+	LOG_INF("SAP v3 resume rejected (reason=%u); central will fall back to full PQ", reason);
+	return sap_send_auth_frame(s, SAP_MSG_RESUME_REJECT, (const uint8_t *)&rej, sizeof(rej));
+}
+
+static int sap_handle_resume_central(struct bt_sap_session *s, const uint8_t *data, size_t len)
+{
+	const struct sap_msg_resume_central *rc = (const struct sap_msg_resume_central *)data;
+	struct sap_msg_resume_peripheral rp;
+	struct sap_pq_metrics m;
+	struct sap_pq_bond bond;
+	bool use_prev = false;
+	uint32_t rc_epoch;
+	uint32_t expected_epoch;
+	const uint8_t *rk;
+	uint8_t tr[SAP_PQ_HASH_LEN];
+	int err;
+
+	if (s->runtime.role != SAP_ROLE_PERIPHERAL || len != sizeof(*rc) ||
+	    s->runtime.state != BT_SAP_STATE_IDLE) {
+		return -EPROTO;
+	}
+
+	sap_pq_metrics_get(&m);
+	s->runtime.handshake_start_ms = k_uptime_get();
+	s->runtime.mlkem_calls_start = m.mlkem_calls;
+
+	rc_epoch = sys_get_le32(rc->epoch_le);
+	err = sap_pq_store_find_rid(rc->rid, &bond, &use_prev);
+	if (err != 0) {
+		return sap_send_resume_reject(s, SAP_RESUME_REJECT_UNKNOWN_RID);
+	}
+
+	expected_epoch = use_prev ? (bond.epoch - 1U) : bond.epoch;
+	if (rc_epoch != expected_epoch) {
+		sap_pq_zeroize(&bond, sizeof(bond));
+		return sap_send_resume_reject(s, SAP_RESUME_REJECT_EPOCH_MISMATCH);
+	}
+
+	if (rc_epoch >= CONFIG_BT_SAP_PQ_MAX_RESUME_EPOCHS) {
+		sap_pq_zeroize(&bond, sizeof(bond));
+		return sap_send_resume_reject(s, SAP_RESUME_REJECT_REKEY_REQUIRED);
+	}
+
+	rp.version = SAP_VERSION;
+	rp.type = SAP_MSG_RESUME_PERIPHERAL;
+	err = sap_pq_random(rp.nonce, SAP_NONCE_LEN);
+	if (err != 0) {
+		sap_pq_zeroize(&bond, sizeof(bond));
+		return err;
+	}
+
+	err = sap_pq_sha256((const uint8_t *)"SAP3-res", 8U, data, len, (const uint8_t *)&rp,
+			    sizeof(rp), NULL, 0U, tr);
+	if (err != 0) {
+		sap_pq_zeroize(&bond, sizeof(bond));
+		return err;
+	}
+
+	rk = use_prev ? bond.rk_prev : bond.rk;
+	err = sap_pq_extract(tr, sizeof(tr), rk, SAP_PQ_ROOT_KEY_LEN, s->auth.prk);
+	if (err != 0) {
+		sap_pq_zeroize(&bond, sizeof(bond));
+		return err;
+	}
+
+	memcpy(s->auth.transcript_hash, tr, sizeof(tr));
+	s->auth.resume_bond = bond;
+	s->auth.resume_use_prev = use_prev;
+	sap_pq_zeroize(&bond, sizeof(bond));
+
+	s->runtime.resumed = true;
+	s->runtime.epoch = rc_epoch;
+	s->runtime.state = BT_SAP_STATE_WAIT_RESUME_CENTRAL_FINISHED;
+
+	return sap_send_auth_frame(s, SAP_MSG_RESUME_PERIPHERAL, (const uint8_t *)&rp, sizeof(rp));
+}
+
+static int sap_handle_resume_reject(struct bt_sap_session *s, const uint8_t *data, size_t len)
+{
+	const struct sap_msg_resume_reject *rej = (const struct sap_msg_resume_reject *)data;
+
+	if (s->runtime.role != SAP_ROLE_CENTRAL || len != sizeof(*rej) ||
+	    s->runtime.state != BT_SAP_STATE_WAIT_RESUME_PERIPHERAL) {
+		return -EPROTO;
+	}
+
+	LOG_INF("SAP v3 resume rejected by peripheral (reason=%u) -> upward fallback to full PQ",
+		rej->reason);
+	(void)sap_pq_store_delete(s->auth.resume_bond.peer_id);
+	sap_pq_zeroize(&s->auth.resume_bond, sizeof(s->auth.resume_bond));
+
+	return sap_send_central_hello(s);
+}
+
+static int sap_handle_resume_peripheral(struct bt_sap_session *s, const uint8_t *data, size_t len)
+{
+	const struct sap_msg_resume_peripheral *rp = (const struct sap_msg_resume_peripheral *)data;
+	uint8_t tr[SAP_PQ_HASH_LEN];
+	int err;
+
+	if (s->runtime.role != SAP_ROLE_CENTRAL || len != sizeof(*rp) ||
+	    s->runtime.state != BT_SAP_STATE_WAIT_RESUME_PERIPHERAL) {
+		return -EPROTO;
+	}
+
+	err = sap_pq_sha256((const uint8_t *)"SAP3-res", 8U, (const uint8_t *)&s->auth.rc_buf,
+			    sizeof(s->auth.rc_buf), data, len, NULL, 0U, tr);
+	if (err != 0) {
+		return err;
+	}
+
+	err = sap_pq_extract(tr, sizeof(tr), s->auth.resume_bond.rk, SAP_PQ_ROOT_KEY_LEN,
+			     s->auth.prk);
+	if (err != 0) {
+		return err;
+	}
+
+	memcpy(s->auth.transcript_hash, tr, sizeof(tr));
+	s->runtime.state = BT_SAP_STATE_WAIT_RESUME_PERIPHERAL_FINISHED;
+
+	return sap_send_finished(s, SAP_MSG_RESUME_CENTRAL_FINISHED);
+}
+
+static int sap_handle_resume_finished(struct bt_sap_session *s, uint8_t type, const uint8_t *data,
+				      size_t len, struct sap_event_queue *events)
+{
+	bool central = (s->runtime.role == SAP_ROLE_CENTRAL);
+	uint8_t unused[1];
+	size_t plain_len;
+	int err;
+
+	if (len != sizeof(struct sap_msg_finished) ||
+	    (central && (type != SAP_MSG_RESUME_PERIPHERAL_FINISHED ||
+			 s->runtime.state != BT_SAP_STATE_WAIT_RESUME_PERIPHERAL_FINISHED)) ||
+	    (!central && (type != SAP_MSG_RESUME_CENTRAL_FINISHED ||
+			  s->runtime.state != BT_SAP_STATE_WAIT_RESUME_CENTRAL_FINISHED))) {
+		return -EPROTO;
+	}
+
+	err = sap_handshake_aead(s, type, false, data + 2U, len - 2U, unused, sizeof(unused),
+				 &plain_len);
+	if (err != 0 || plain_len != 0U) {
+		return -EKEYREJECTED;
+	}
+
+	err = sap_derive_session_keys(s);
+	if (err != 0) {
+		return err;
+	}
+
+	if (central) {
+		err = sap_pq_bond_advance(&s->auth.resume_bond, false);
+		if (err == 0) {
+			(void)sap_pq_store_save(&s->auth.resume_bond);
+		}
+	} else {
+		if (!s->auth.resume_use_prev) {
+			err = sap_pq_bond_advance(&s->auth.resume_bond, true);
+			if (err == 0) {
+				(void)sap_pq_store_save(&s->auth.resume_bond);
+			}
+		}
+		err = sap_send_finished(s, SAP_MSG_RESUME_PERIPHERAL_FINISHED);
+		if (err != 0) {
+			return err;
+		}
+	}
+
+	sap_pq_zeroize(s->auth.prk, sizeof(s->auth.prk));
+	sap_pq_zeroize(&s->auth.resume_bond, sizeof(s->auth.resume_bond));
+	sap_notify_authenticated(s, "SAP v3 fast symmetric ratchet resumed", events);
 	return 0;
 }
 
@@ -1011,8 +1338,6 @@ int bt_sap_handle_auth_rx(struct bt_sap_session *session, const uint8_t *data, s
 		.capacity = ARRAY_SIZE(event_storage),
 	};
 	struct bt_sap_context *ctx;
-	struct net_buf_simple msg;
-	uint8_t msg_data[SAP_MAX_AUTH_FRAME_LEN];
 	int err = -EPROTO;
 	uint8_t version;
 	uint8_t type;
@@ -1033,28 +1358,20 @@ int bt_sap_handle_auth_rx(struct bt_sap_session *session, const uint8_t *data, s
 		goto out;
 	}
 
-	if (sap_transport_payload_max(session) < SAP_MAX_FRAME_LEN ||
-	    len > SAP_MAX_AUTH_FRAME_LEN) {
+	if (len < 2U || len > SAP_MAX_AUTH_FRAME_LEN) {
 		SAP_TRACE_HEXDUMP_DBG(data, len, "SAP auth rx");
 		sap_fail(session, -EMSGSIZE, &events);
 		err = -EMSGSIZE;
 		goto out;
 	}
 
-	if (len < 2U) {
-		SAP_TRACE_HEXDUMP_DBG(data, len, "SAP auth rx");
-		sap_fail(session, -EMSGSIZE, &events);
-		err = -EMSGSIZE;
-		goto out;
-	}
-
-	memcpy(msg_data, data, len);
-	net_buf_simple_init_with_data(&msg, msg_data, len);
-	version = net_buf_simple_pull_u8(&msg);
-	type = net_buf_simple_pull_u8(&msg);
+	version = data[0];
+	type = data[1];
 	SAP_TRACE_HEXDUMP_DBG(data, len, "SAP auth rx");
 
 	if (version != SAP_VERSION) {
+		LOG_ERR("SAP rejecting unsupported protocol version %u (require v%u, no downgrade)",
+			version, SAP_VERSION);
 		sap_fail(session, -EPROTO, &events);
 		err = -EPROTO;
 		goto out;
@@ -1062,8 +1379,10 @@ int bt_sap_handle_auth_rx(struct bt_sap_session *session, const uint8_t *data, s
 
 	switch (type) {
 	case SAP_MSG_CENTRAL_HELLO:
+		err = sap_handle_central_hello(session, data, len);
+		break;
 	case SAP_MSG_PERIPHERAL_HELLO:
-		err = sap_handle_hello(session, type, &msg);
+		err = sap_handle_peripheral_hello(session, data, len);
 		break;
 	case SAP_MSG_CENTRAL_AUTH:
 	case SAP_MSG_PERIPHERAL_AUTH:
@@ -1072,6 +1391,19 @@ int bt_sap_handle_auth_rx(struct bt_sap_session *session, const uint8_t *data, s
 	case SAP_MSG_CENTRAL_FINISHED:
 	case SAP_MSG_PERIPHERAL_FINISHED:
 		err = sap_handle_finished(session, type, data, len, &events);
+		break;
+	case SAP_MSG_RESUME_CENTRAL:
+		err = sap_handle_resume_central(session, data, len);
+		break;
+	case SAP_MSG_RESUME_PERIPHERAL:
+		err = sap_handle_resume_peripheral(session, data, len);
+		break;
+	case SAP_MSG_RESUME_CENTRAL_FINISHED:
+	case SAP_MSG_RESUME_PERIPHERAL_FINISHED:
+		err = sap_handle_resume_finished(session, type, data, len, &events);
+		break;
+	case SAP_MSG_RESUME_REJECT:
+		err = sap_handle_resume_reject(session, data, len);
 		break;
 	default:
 		err = -EPROTO;
@@ -1097,7 +1429,7 @@ int bt_sap_send_secure(struct bt_sap_session *session, uint8_t msg_type, const u
 		.capacity = ARRAY_SIZE(event_storage),
 	};
 	struct bt_sap_context *ctx;
-	uint8_t buffer[SAP_MAX_FRAME_LEN];
+	uint8_t buffer[SAP_MAX_SECURE_FRAME_LEN];
 	size_t out_len;
 	uint64_t counter;
 	int err;
@@ -1189,8 +1521,7 @@ int bt_sap_handle_secure_rx(struct bt_sap_session *session, const uint8_t *data,
 		goto out;
 	}
 
-	if (sap_transport_payload_max(session) < SAP_MAX_FRAME_LEN ||
-	    len > SAP_MAX_SECURE_FRAME_LEN) {
+	if (len > SAP_MAX_SECURE_FRAME_LEN) {
 		sap_fail(session, -EMSGSIZE, &events);
 		err = -EMSGSIZE;
 		goto out;
@@ -1207,6 +1538,7 @@ int bt_sap_handle_secure_rx(struct bt_sap_session *session, const uint8_t *data,
 	err = sap_decrypt_internal(session, data, len, &msg_type, plaintext, sizeof(plaintext),
 				   &plaintext_len);
 	if (err != 0) {
+		LOG_ERR("SAP v3 AES-256-GCM decrypt/auth failed (%d)", err);
 		sap_fail(session, err, &events);
 		goto out;
 	}
@@ -1229,6 +1561,23 @@ out:
 	if (err == 0 && payload_cb != NULL) {
 		payload_cb(&payload_event, msg_type, plaintext, plaintext_len);
 	}
-	sap_memzero(plaintext, sizeof(plaintext));
+	sap_pq_zeroize(plaintext, sizeof(plaintext));
 	return err;
+}
+
+void bt_sap_get_pq_metrics(struct bt_sap_pq_metrics *out)
+{
+	struct sap_pq_metrics m;
+
+	if (out == NULL) {
+		return;
+	}
+
+	sap_pq_metrics_get(&m);
+	out->mlkem_keygen_us = m.mlkem_keygen_us;
+	out->mlkem_encaps_us = m.mlkem_encaps_us;
+	out->mlkem_decaps_us = m.mlkem_decaps_us;
+	out->x25519_keygen_us = m.x25519_keygen_us;
+	out->x25519_shared_us = m.x25519_shared_us;
+	out->mlkem_calls = m.mlkem_calls;
 }
