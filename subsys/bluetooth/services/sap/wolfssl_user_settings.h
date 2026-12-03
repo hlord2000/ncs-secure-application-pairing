@@ -33,7 +33,17 @@ extern "C" {
 #define SIZEOF_LONG_LONG 8
 #define WOLFSSL_GENERAL_ALIGNMENT 4
 #define WOLFSSL_NO_MALLOC
+/* Thumb-2 inline assembly on ARMv8-M mainline (sources added by wolfssl_asm.cmake). */
+#if defined(CONFIG_ARMV7_M_ARMV8_M_MAINLINE)
+#define WOLFSSL_ARMASM
+#define WOLFSSL_ARMASM_THUMB2
+#define WOLFSSL_ARMASM_INLINE
+#define WOLFSSL_ARMASM_NO_NEON
+#define WOLFSSL_ARMASM_NO_HW_CRYPTO
+#define WOLFSSL_NO_HASH_RAW
+#else
 #define WOLFSSL_NO_ASM
+#endif
 #define TFM_TIMING_RESISTANT
 #define WC_NO_HARDEN_WARNING
 
@@ -68,7 +78,6 @@ extern int sap_pq_rand_block(unsigned char *output, unsigned int sz);
 
 /* X25519 (no Ed25519) */
 #define HAVE_CURVE25519
-#define CURVE25519_SMALL
 
 /* ML-KEM-768 (FIPS 203), small memory, static key objects. */
 #define WOLFSSL_HAVE_MLKEM

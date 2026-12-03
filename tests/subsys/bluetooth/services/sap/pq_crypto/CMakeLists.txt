@@ -14,3 +14,5 @@ target_sources(app PRIVATE
   ${SAP_DIR}/sap_pq_store.c
 )
 zephyr_include_directories(${SAP_DIR})
+include(${SAP_DIR}/wolfssl_asm.cmake)
+sap_wolfssl_asm_sources(app)
